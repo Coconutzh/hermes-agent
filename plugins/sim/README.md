@@ -16,8 +16,8 @@ SIM_SERVICE_TOKEN=replace-with-the-same-token-as-SIM-HERMES_SERVICE_TOKEN
 ## Current Modes
 
 - `read_only`: reads canvas summaries and selected node details through SIM Local Canvas Agent Runtime.
-- `propose`: asks SIM to produce a proposal summary without writing to the canvas.
-- `apply_after_confirm`: intentionally not enabled yet; SIM must own confirmation, patch execution, and verification.
+- `propose`: asks SIM to produce a proposal summary without writing to the canvas. Mutating proposals return a `pendingActionId`.
+- `apply_after_confirm`: executes a previously proposed action only when the user has confirmed and the tool call includes that exact `pendingActionId`; SIM still owns patch execution and verification.
 
 ## Boundaries
 

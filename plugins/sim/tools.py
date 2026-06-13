@@ -14,8 +14,9 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
     "description": (
         "Call SIM's internal Local Canvas Agent Runtime through a controlled "
         "server-side API. Use this when the user asks about a SIM canvas or "
-        "wants canvas-aware work. Supported modes are read_only and propose; "
-        "apply_after_confirm is reserved for a later SIM confirmation flow."
+        "wants canvas-aware work. Use read_only for inspection, propose for "
+        "drafting changes, and apply_after_confirm only when the user has "
+        "confirmed a SIM pendingActionId returned by a prior proposal."
     ),
     "parameters": {
         "type": "object",
@@ -52,7 +53,7 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
             "mode": {
                 "type": "string",
                 "enum": ["read_only", "propose", "apply_after_confirm"],
-                "description": "Canvas execution mode. Prefer read_only until SIM approval flow is available.",
+                "description": "Canvas execution mode. apply_after_confirm requires a SIM pendingActionId from a prior proposal.",
                 "default": "read_only",
             },
             "confirmationMode": {
@@ -60,6 +61,13 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
                 "enum": ["auto", "manual"],
                 "description": "SIM confirmation behavior. Use manual for potentially mutating flows.",
                 "default": "manual",
+            },
+            "pendingActionId": {
+                "type": "string",
+                "description": (
+                    "SIM pending action id returned by a prior proposal. "
+                    "Required for apply_after_confirm; never invent this value."
+                ),
             },
             "traceId": {
                 "type": "string",
@@ -137,6 +145,10 @@ def _build_body(args: Dict[str, Any]) -> Dict[str, Any]:
         value = context.get(key) if isinstance(context.get(key), str) else args.get(key)
         if isinstance(value, str) and value.strip():
             body[key] = value.strip()
+
+    pending_action_id = args.get("pendingActionId")
+    if isinstance(pending_action_id, str) and pending_action_id.strip():
+        body["pendingActionId"] = pending_action_id.strip()
 
     selected = args.get("selectedNodeIds")
     if not isinstance(selected, list):
