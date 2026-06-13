@@ -39,7 +39,7 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from hermes_constants import get_hermes_home, display_hermes_home
+from hermes_constants import get_hermes_home, get_skills_dir, display_hermes_home
 from typing import Dict, Any, List, Optional, Tuple
 
 from utils import atomic_replace, is_truthy_value
@@ -107,9 +107,17 @@ import yaml
 # All skills live in ~/.hermes/skills/ (single source of truth)
 HERMES_HOME = get_hermes_home()
 SKILLS_DIR = HERMES_HOME / "skills"
+_DEFAULT_SKILLS_DIR = SKILLS_DIR
 
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
+
+
+def _local_skills_dir() -> Path:
+    """Return the active local skills dir, preserving test monkeypatches."""
+    if SKILLS_DIR != _DEFAULT_SKILLS_DIR:
+        return SKILLS_DIR
+    return get_skills_dir()
 
 
 def _containing_skills_root(skill_path: Path) -> Path:
@@ -131,7 +139,7 @@ def _containing_skills_root(skill_path: Path) -> Path:
             return root
         except (ValueError, OSError):
             continue
-    return SKILLS_DIR
+    return _local_skills_dir()
 
 
 def _pinned_guard(name: str) -> Optional[str]:
@@ -270,9 +278,10 @@ def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[st
 
 def _resolve_skill_dir(name: str, category: str = None) -> Path:
     """Build the directory path for a new skill, optionally under a category."""
+    skills_dir = _local_skills_dir()
     if category:
-        return SKILLS_DIR / category / name
-    return SKILLS_DIR / name
+        return skills_dir / category / name
+    return skills_dir / name
 
 
 def _find_skill(name: str) -> Optional[Dict[str, Any]]:
@@ -318,7 +327,8 @@ def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
 
     # Collect (profile_name, skills_dir) for every profile EXCEPT the
     # one whose SKILLS_DIR we already searched in _find_skill().
-    active_dir = SKILLS_DIR.resolve() if SKILLS_DIR.exists() else SKILLS_DIR
+    local_skills_dir = _local_skills_dir()
+    active_dir = local_skills_dir.resolve() if local_skills_dir.exists() else local_skills_dir
     candidates: List[Tuple[str, Path]] = []
 
     # Default profile (~/.hermes/skills) — only consider when active is non-default.
@@ -527,7 +537,7 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
     result = {
         "success": True,
         "message": f"Skill '{name}' created.",
-        "path": str(skill_dir.relative_to(SKILLS_DIR)),
+        "path": str(skill_dir.relative_to(_local_skills_dir())),
         "skill_md": str(skill_md),
     }
     if category:

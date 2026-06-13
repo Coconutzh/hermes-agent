@@ -592,8 +592,29 @@ def spawn_background_review_thread(
     else:
         prompt = getattr(agent, "_SKILL_REVIEW_PROMPT", _SKILL_REVIEW_PROMPT)
 
+    try:
+        from hermes_constants import get_session_storage_namespace
+
+        storage_namespace = get_session_storage_namespace()
+    except Exception:
+        storage_namespace = None
+
     def _target() -> None:
-        _run_review_in_thread(agent, messages_snapshot, prompt)
+        try:
+            from hermes_constants import set_session_storage_namespace
+
+            set_session_storage_namespace(storage_namespace)
+        except Exception:
+            pass
+        try:
+            _run_review_in_thread(agent, messages_snapshot, prompt)
+        finally:
+            try:
+                from hermes_constants import set_session_storage_namespace
+
+                set_session_storage_namespace(None)
+            except Exception:
+                pass
 
     return _target, prompt
 

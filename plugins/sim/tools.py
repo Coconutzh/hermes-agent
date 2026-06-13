@@ -8,6 +8,19 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict
 
+AGENT_CODE_ENUM = [
+    "chief_director",
+    "show_director",
+    "stage_design",
+    "visual",
+    "broadcast_camera",
+    "lighting_sound",
+    "special_effects",
+    "music",
+    "props_costume",
+    "production",
+]
+
 
 SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
     "name": "sim_canvas_agent_run",
@@ -88,6 +101,102 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
     },
 }
 
+SIM_SKILL_PROPOSAL_RUN_SCHEMA: Dict[str, Any] = {
+    "name": "sim_skill_proposal_run",
+    "description": (
+        "Create or inspect SIM team/organization skill proposals through SIM's "
+        "controlled review flow. This tool never publishes, enables, disables, "
+        "or deletes production SIM skills; it only reads published skills and "
+        "creates proposal records for admin review."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "operation": {
+                "type": "string",
+                "enum": [
+                    "list_published",
+                    "read",
+                    "propose_create",
+                    "propose_patch",
+                    "submit_review",
+                    "compare",
+                ],
+                "description": "Skill proposal operation to run in SIM.",
+            },
+            "userId": {
+                "type": "string",
+                "description": "Optional for local testing; production calls use server-side SIM metadata.",
+            },
+            "organizationId": {
+                "type": "string",
+                "description": "SIM organization id that owns the skill or proposal.",
+            },
+            "workspaceId": {"type": "string", "description": "Optional SIM workspace id."},
+            "workgroupId": {"type": "string", "description": "Optional SIM workgroup id."},
+            "agentCode": {
+                "type": "string",
+                "enum": AGENT_CODE_ENUM,
+                "description": "Optional SIM agent code scope for listing or proposals.",
+            },
+            "skillId": {
+                "type": "string",
+                "description": "Published SIM skill id for read operations.",
+            },
+            "targetSkillId": {
+                "type": "string",
+                "description": "Published SIM skill id targeted by a patch proposal.",
+            },
+            "proposalId": {
+                "type": "string",
+                "description": "SIM skill proposal id for submit_review or compare.",
+            },
+            "title": {"type": "string", "description": "Proposal title."},
+            "description": {"type": "string", "description": "Proposal description."},
+            "proposedContent": {
+                "type": "string",
+                "description": "Full proposed skill content for create or patch proposals.",
+            },
+            "proposedDiff": {
+                "type": "string",
+                "description": "Optional human-readable diff for patch proposals.",
+            },
+            "evidenceRefs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Evidence references supporting the proposal.",
+            },
+            "risk": {
+                "type": "string",
+                "enum": ["low", "medium", "high"],
+                "description": "Risk level for the proposal.",
+                "default": "medium",
+            },
+            "status": {
+                "type": "string",
+                "enum": ["draft", "pending_review"],
+                "description": "Initial proposal status. Use pending_review when ready for admin review.",
+                "default": "pending_review",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum skills to list.",
+                "default": 50,
+            },
+            "traceId": {
+                "type": "string",
+                "description": "Optional distributed trace id to pass through to SIM.",
+            },
+            "hermesRunId": {
+                "type": "string",
+                "description": "Optional Hermes run/session id for SIM audit correlation.",
+            },
+        },
+        "required": ["operation"],
+        "additionalProperties": False,
+    },
+}
+
 
 def check_sim_requirements() -> bool:
     return bool(os.getenv("SIM_INTERNAL_API_URL") and os.getenv("SIM_SERVICE_TOKEN"))
@@ -107,6 +216,38 @@ def _service_token() -> str:
 
 def _error(message: str, **extra: Any) -> str:
     return _json({"success": False, "error": message, **extra})
+
+
+def _post_sim_internal(path: str, body: Dict[str, Any], tool_name: str, timeout: int = 60) -> str:
+    url = f"{_base_url()}{path}"
+    trace_id = body.get("traceId")
+    headers = {
+        "Content-Type": "application/json",
+        "X-Sim-Service-Token": _service_token(),
+        "X-Hermes-Tool": tool_name,
+    }
+    if isinstance(trace_id, str) and trace_id:
+        headers["X-Trace-Id"] = trace_id
+
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        payload = exc.read().decode("utf-8", errors="replace")
+        if payload:
+            return payload
+        return _error("SIM internal API returned an HTTP error", status=exc.code)
+    except urllib.error.URLError as exc:
+        return _error(f"SIM internal API is unavailable: {exc.reason}")
+    except TimeoutError:
+        return _error("SIM internal API timed out")
 
 
 def _sim_context() -> Dict[str, Any]:
@@ -163,6 +304,45 @@ def _build_body(args: Dict[str, Any]) -> Dict[str, Any]:
     return body
 
 
+def _build_skill_body(args: Dict[str, Any]) -> Dict[str, Any]:
+    context = _sim_context()
+    body: Dict[str, Any] = {
+        "operation": str(args.get("operation") or ""),
+        "userId": _context_string(context, "userId", args),
+        "organizationId": _context_string(context, "organizationId", args),
+    }
+
+    for key in (
+        "workspaceId",
+        "workgroupId",
+        "agentCode",
+        "skillId",
+        "targetSkillId",
+        "proposalId",
+        "title",
+        "description",
+        "proposedContent",
+        "proposedDiff",
+        "risk",
+        "status",
+        "traceId",
+        "hermesRunId",
+    ):
+        value = context.get(key) if isinstance(context.get(key), str) else args.get(key)
+        if isinstance(value, str) and value.strip():
+            body[key] = value.strip()
+
+    evidence_refs = args.get("evidenceRefs")
+    if isinstance(evidence_refs, list):
+        body["evidenceRefs"] = [str(item) for item in evidence_refs if str(item)]
+
+    limit = args.get("limit")
+    if isinstance(limit, int):
+        body["limit"] = limit
+
+    return body
+
+
 def handle_sim_canvas_agent_run(args: Dict[str, Any], **_kw: Any) -> str:
     if not check_sim_requirements():
         return _error("SIM_INTERNAL_API_URL and SIM_SERVICE_TOKEN must be configured")
@@ -176,32 +356,28 @@ def handle_sim_canvas_agent_run(args: Dict[str, Any], **_kw: Any) -> str:
             errorCode="SIM_CONTEXT_MISSING",
         )
 
-    url = f"{_base_url()}/api/internal/hermes/canvas-agent/run"
-    trace_id = body.get("traceId")
-    headers = {
-        "Content-Type": "application/json",
-        "X-Sim-Service-Token": _service_token(),
-        "X-Hermes-Tool": "sim_canvas_agent_run",
-    }
-    if isinstance(trace_id, str) and trace_id:
-        headers["X-Trace-Id"] = trace_id
-
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers=headers,
-        method="POST",
+    return _post_sim_internal(
+        "/api/internal/hermes/canvas-agent/run",
+        body,
+        "sim_canvas_agent_run",
     )
 
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return response.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        payload = exc.read().decode("utf-8", errors="replace")
-        if payload:
-            return payload
-        return _error("SIM canvas agent API returned an HTTP error", status=exc.code)
-    except urllib.error.URLError as exc:
-        return _error(f"SIM canvas agent API is unavailable: {exc.reason}")
-    except TimeoutError:
-        return _error("SIM canvas agent API timed out")
+
+def handle_sim_skill_proposal_run(args: Dict[str, Any], **_kw: Any) -> str:
+    if not check_sim_requirements():
+        return _error("SIM_INTERNAL_API_URL and SIM_SERVICE_TOKEN must be configured")
+
+    body = _build_skill_body(args)
+    missing = [key for key in ("operation", "userId", "organizationId") if not body.get(key)]
+    if missing:
+        return _error(
+            "SIM skill proposal context is missing required fields",
+            missing=missing,
+            errorCode="SIM_CONTEXT_MISSING",
+        )
+
+    return _post_sim_internal(
+        "/api/internal/hermes/skill-proposals/run",
+        body,
+        "sim_skill_proposal_run",
+    )

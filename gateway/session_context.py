@@ -136,6 +136,22 @@ def set_session_vars(
         _SESSION_MESSAGE_ID.set(message_id),
     ]
     try:
+        from hermes_constants import (
+            derive_session_storage_namespace,
+            set_session_storage_namespace,
+        )
+
+        tokens.append(
+            set_session_storage_namespace(
+                derive_session_storage_namespace(
+                    session_key=session_key,
+                    session_metadata=session_metadata or {},
+                )
+            )
+        )
+    except Exception:
+        pass
+    try:
         from agent.runtime_cwd import set_session_cwd
 
         set_session_cwd(cwd)
@@ -168,6 +184,12 @@ def clear_session_vars(tokens: list) -> None:
         _SESSION_MESSAGE_ID,
     ):
         var.set("")
+    try:
+        from hermes_constants import set_session_storage_namespace
+
+        set_session_storage_namespace(None)
+    except Exception:
+        pass
     try:
         from agent.runtime_cwd import clear_session_cwd
 

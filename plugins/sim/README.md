@@ -5,6 +5,7 @@ This plugin exposes controlled SIM tools to Hermes. It is a bridge to SIM intern
 ## Tools
 
 - `sim_canvas_agent_run`: calls `POST /api/internal/hermes/canvas-agent/run` on the SIM backend.
+- `sim_skill_proposal_run`: calls `POST /api/internal/hermes/skill-proposals/run` on the SIM backend. It can list/read published SIM skills and create/submit/compare proposals, but cannot publish, enable, disable, or delete production skills.
 
 ## Environment
 
@@ -24,4 +25,5 @@ SIM_SERVICE_TOKEN=replace-with-the-same-token-as-SIM-HERMES_SERVICE_TOKEN
 - Hermes must not connect to the SIM database.
 - Hermes must not create low-level workflow operations.
 - Hermes must not publish SIM team or organization skills directly.
+- Hermes must only submit SIM skill proposals for admin review; SIM owns publish, revision, rollback, and binding changes.
 - SIM re-checks user/workspace/workflow permissions on every tool call.

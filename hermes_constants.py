@@ -5,6 +5,7 @@ without risk of circular imports.
 """
 
 import os
+import re
 import sys
 import sysconfig
 from contextvars import ContextVar, Token
@@ -16,6 +17,10 @@ _UNSET = object()
 _HERMES_HOME_OVERRIDE: ContextVar[str | object] = ContextVar(
     "_HERMES_HOME_OVERRIDE", default=_UNSET
 )
+_SESSION_STORAGE_NAMESPACE: ContextVar[str | object] = ContextVar(
+    "_SESSION_STORAGE_NAMESPACE", default=_UNSET
+)
+_SESSION_STORAGE_NAMESPACE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def set_hermes_home_override(path: str | Path | None) -> Token:
@@ -39,6 +44,12 @@ def get_hermes_home_override() -> str | None:
     if override is _UNSET or not override:
         return None
     return str(override)
+
+
+def set_session_storage_namespace(namespace: str | None) -> Token:
+    """Set a context-local personal-state namespace."""
+    value: str | object = _UNSET if not namespace else str(namespace)
+    return _SESSION_STORAGE_NAMESPACE.set(value)
 
 
 def _get_platform_default_hermes_home() -> Path:
@@ -106,6 +117,62 @@ def get_hermes_home() -> Path:
                 pass
 
     return _get_platform_default_hermes_home()
+
+
+def _sanitize_session_storage_namespace(value: str) -> str:
+    """Return a filesystem-safe session storage namespace."""
+    cleaned = _SESSION_STORAGE_NAMESPACE_RE.sub("_", value.strip())
+    cleaned = cleaned.strip("._-")
+    return cleaned[:160]
+
+
+def derive_session_storage_namespace(
+    *, session_key: str = "", session_metadata: object = None
+) -> str | None:
+    """Derive a SIM storage namespace from gateway/API session context.
+
+    Hermes' default profile is single-user. SIM runs Hermes as a multi-user
+    API server, so personal memory/skills must not share one
+    ``HERMES_HOME/memories`` or ``HERMES_HOME/skills`` directory.  We only
+    derive a namespace for SIM calls, identified either by structured SIM
+    metadata or by an ``X-Hermes-Session-Key`` beginning with ``sim:``.
+    """
+    metadata = session_metadata if isinstance(session_metadata, dict) else {}
+    sim = metadata.get("sim") if isinstance(metadata, dict) else None
+    if isinstance(sim, dict):
+        user_id = str(sim.get("userId") or "").strip()
+        if user_id:
+            organization_id = str(sim.get("organizationId") or "none").strip() or "none"
+            namespace = _sanitize_session_storage_namespace(
+                f"sim_org_{organization_id}_user_{user_id}"
+            )
+            return namespace or None
+
+    if isinstance(session_key, str) and session_key.startswith("sim:"):
+        namespace = _sanitize_session_storage_namespace(session_key)
+        return namespace or None
+
+    return None
+
+
+def get_session_storage_namespace() -> str | None:
+    """Return the active SIM storage namespace for user-scoped state."""
+    namespace = _SESSION_STORAGE_NAMESPACE.get()
+    if namespace is _UNSET or not namespace:
+        return None
+    return str(namespace)
+
+
+def get_personal_state_dir() -> Path:
+    """Return the directory for personal memory/skills state.
+
+    Non-SIM callers keep the historical ``HERMES_HOME`` layout.  SIM API
+    sessions are isolated under ``HERMES_HOME/session_state/<namespace>``.
+    """
+    namespace = get_session_storage_namespace()
+    if namespace:
+        return get_hermes_home() / "session_state" / namespace
+    return get_hermes_home()
 
 
 def get_default_hermes_root() -> Path:
@@ -405,7 +472,7 @@ def get_config_path() -> Path:
 
 def get_skills_dir() -> Path:
     """Return the path to the skills directory under HERMES_HOME."""
-    return get_hermes_home() / "skills"
+    return get_personal_state_dir() / "skills"
 
 
 
