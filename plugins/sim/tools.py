@@ -21,6 +21,23 @@ AGENT_CODE_ENUM = [
     "production",
 ]
 
+ALLOWED_CANVAS_MODES = {"read_only", "propose", "apply_after_confirm"}
+ALLOWED_SKILL_PROPOSAL_OPERATIONS = {
+    "list_published",
+    "read",
+    "propose_create",
+    "propose_patch",
+    "submit_review",
+    "compare",
+}
+FORBIDDEN_SKILL_PROPOSAL_OPERATIONS = {
+    "publish",
+    "enable",
+    "disable",
+    "delete",
+    "rollback",
+}
+
 
 SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
     "name": "sim_canvas_agent_run",
@@ -347,6 +364,20 @@ def handle_sim_canvas_agent_run(args: Dict[str, Any], **_kw: Any) -> str:
     if not check_sim_requirements():
         return _error("SIM_INTERNAL_API_URL and SIM_SERVICE_TOKEN must be configured")
 
+    mode = str(args.get("mode") or "read_only")
+    if mode not in ALLOWED_CANVAS_MODES:
+        return _error(
+            "Unsupported SIM canvas execution mode",
+            mode=mode,
+            allowed=sorted(ALLOWED_CANVAS_MODES),
+            errorCode="SIM_MODE_NOT_ALLOWED",
+        )
+    if mode == "apply_after_confirm" and not str(args.get("pendingActionId") or "").strip():
+        return _error(
+            "apply_after_confirm requires a SIM pendingActionId from a prior proposal",
+            errorCode="SIM_CONFIRMATION_REQUIRED",
+        )
+
     body = _build_body(args)
     missing = [key for key in ("userId", "workspaceId", "workflowId") if not body.get(key)]
     if missing:
@@ -366,6 +397,18 @@ def handle_sim_canvas_agent_run(args: Dict[str, Any], **_kw: Any) -> str:
 def handle_sim_skill_proposal_run(args: Dict[str, Any], **_kw: Any) -> str:
     if not check_sim_requirements():
         return _error("SIM_INTERNAL_API_URL and SIM_SERVICE_TOKEN must be configured")
+
+    operation = str(args.get("operation") or "")
+    if (
+        operation in FORBIDDEN_SKILL_PROPOSAL_OPERATIONS
+        or operation not in ALLOWED_SKILL_PROPOSAL_OPERATIONS
+    ):
+        return _error(
+            "Unsupported SIM skill proposal operation",
+            operation=operation,
+            allowed=sorted(ALLOWED_SKILL_PROPOSAL_OPERATIONS),
+            errorCode="SIM_OPERATION_NOT_ALLOWED",
+        )
 
     body = _build_skill_body(args)
     missing = [key for key in ("operation", "userId", "organizationId") if not body.get(key)]
