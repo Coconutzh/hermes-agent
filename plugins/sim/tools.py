@@ -22,7 +22,7 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
         "properties": {
             "userId": {
                 "type": "string",
-                "description": "SIM user id whose permissions must be enforced.",
+                "description": "Optional for local testing; production calls use server-side SIM metadata.",
             },
             "organizationId": {
                 "type": "string",
@@ -30,11 +30,11 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
             },
             "workspaceId": {
                 "type": "string",
-                "description": "SIM workspace/canvas id.",
+                "description": "Optional for local testing; production calls use server-side SIM metadata.",
             },
             "workflowId": {
                 "type": "string",
-                "description": "SIM workflow id backing the canvas.",
+                "description": "Optional for local testing; production calls use server-side SIM metadata.",
             },
             "chatId": {
                 "type": "string",
@@ -75,7 +75,7 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
                 "additionalProperties": True,
             },
         },
-        "required": ["userId", "workspaceId", "workflowId", "message"],
+        "required": ["message"],
         "additionalProperties": False,
     },
 }
@@ -101,22 +101,46 @@ def _error(message: str, **extra: Any) -> str:
     return _json({"success": False, "error": message, **extra})
 
 
+def _sim_context() -> Dict[str, Any]:
+    try:
+        from gateway.session_context import get_session_metadata
+    except Exception:
+        return {}
+
+    metadata = get_session_metadata({})
+    sim_context = metadata.get("sim") if isinstance(metadata, dict) else None
+    return sim_context if isinstance(sim_context, dict) else {}
+
+
+def _context_string(context: Dict[str, Any], key: str, args: Dict[str, Any]) -> str:
+    value = context.get(key)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    fallback = args.get(key)
+    if isinstance(fallback, str) and fallback.strip():
+        return fallback.strip()
+    return ""
+
+
 def _build_body(args: Dict[str, Any]) -> Dict[str, Any]:
+    context = _sim_context()
     body: Dict[str, Any] = {
-        "userId": str(args.get("userId") or ""),
-        "workspaceId": str(args.get("workspaceId") or ""),
-        "workflowId": str(args.get("workflowId") or ""),
+        "userId": _context_string(context, "userId", args),
+        "workspaceId": _context_string(context, "workspaceId", args),
+        "workflowId": _context_string(context, "workflowId", args),
         "message": str(args.get("message") or ""),
         "mode": str(args.get("mode") or "read_only"),
         "confirmationMode": str(args.get("confirmationMode") or "manual"),
     }
 
     for key in ("organizationId", "chatId", "traceId", "hermesRunId"):
-        value = args.get(key)
+        value = context.get(key) if isinstance(context.get(key), str) else args.get(key)
         if isinstance(value, str) and value.strip():
-            body[key] = value
+            body[key] = value.strip()
 
     selected = args.get("selectedNodeIds")
+    if not isinstance(selected, list):
+        selected = context.get("selectedNodeIds")
     if isinstance(selected, list):
         body["selectedNodeIds"] = [str(item) for item in selected if str(item)]
 
@@ -132,6 +156,14 @@ def handle_sim_canvas_agent_run(args: Dict[str, Any], **_kw: Any) -> str:
         return _error("SIM_INTERNAL_API_URL and SIM_SERVICE_TOKEN must be configured")
 
     body = _build_body(args)
+    missing = [key for key in ("userId", "workspaceId", "workflowId") if not body.get(key)]
+    if missing:
+        return _error(
+            "SIM request context is missing required fields",
+            missing=missing,
+            errorCode="SIM_CONTEXT_MISSING",
+        )
+
     url = f"{_base_url()}/api/internal/hermes/canvas-agent/run"
     trace_id = body.get("traceId")
     headers = {
