@@ -14,6 +14,29 @@ SIM_INTERNAL_API_URL=http://127.0.0.1:3000
 SIM_SERVICE_TOKEN=replace-with-the-same-token-as-SIM-HERMES_SERVICE_TOKEN
 ```
 
+## Enablement
+
+The SIM plugin is a standalone plugin, so it must be explicitly enabled in
+Hermes `config.yaml`:
+
+```yaml
+plugins:
+  enabled:
+    - sim
+
+platform_toolsets:
+  api_server:
+    - sim
+    - memory
+    - skills
+    - session_search
+```
+
+Keep production API-server toolsets allowlisted. Do not expose terminal, file,
+process, code-execution, or unreviewed MCP toolsets to SIM traffic unless the
+Hermes container, audit policy, and approval workflow are ready for that
+expanded server boundary.
+
 ## Current Modes
 
 - `read_only`: reads canvas summaries and selected node details through SIM Local Canvas Agent Runtime.

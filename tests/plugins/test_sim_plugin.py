@@ -13,6 +13,7 @@ from plugins.sim.tools import (
     handle_sim_canvas_agent_run,
     handle_sim_skill_proposal_run,
 )
+from toolsets import resolve_toolset
 
 
 class _Response:
@@ -66,6 +67,16 @@ def test_register_exposes_only_controlled_sim_tools() -> None:
     ]
     assert {entry["toolset"] for entry in registered} == {"sim"}
     assert all(entry["requires_env"] == ["SIM_INTERNAL_API_URL", "SIM_SERVICE_TOKEN"] for entry in registered)
+
+
+def test_static_toolsets_expose_both_sim_tools() -> None:
+    assert set(resolve_toolset("sim")) == {
+        "sim_canvas_agent_run",
+        "sim_skill_proposal_run",
+    }
+    api_tools = set(resolve_toolset("hermes-api-server"))
+    assert "sim_canvas_agent_run" in api_tools
+    assert "sim_skill_proposal_run" in api_tools
 
 
 def test_requirements_need_sim_url_and_service_token(monkeypatch) -> None:
