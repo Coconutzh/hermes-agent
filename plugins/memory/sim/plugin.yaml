@@ -1,0 +1,7 @@
+name: sim
+version: 0.1.0
+description: "SIM-backed user memory provider. Stores durable user preferences through SIM internal APIs with user/org isolation."
+author: SIM
+requires_env:
+  - SIM_INTERNAL_API_URL
+  - SIM_SERVICE_TOKEN
