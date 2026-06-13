@@ -326,8 +326,12 @@ TOOLSETS = {
     },
 
     "sim": {
-        "description": "SIM canvas and skill-proposal integration tools",
-        "tools": ["sim_canvas_agent_run", "sim_skill_proposal_run"],
+        "description": "SIM canvas, skill-proposal, and external-evidence integration tools",
+        "tools": [
+            "sim_canvas_agent_run",
+            "sim_skill_proposal_run",
+            "sim_external_evidence_prepare",
+        ],
         "includes": []
     },
 
