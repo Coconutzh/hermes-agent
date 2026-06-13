@@ -1,0 +1,27 @@
+# SIM Plugin
+
+This plugin exposes controlled SIM tools to Hermes. It is a bridge to SIM internal APIs; it does not read SIM databases or construct workflow operations inside Hermes.
+
+## Tools
+
+- `sim_canvas_agent_run`: calls `POST /api/internal/hermes/canvas-agent/run` on the SIM backend.
+
+## Environment
+
+```bash
+SIM_INTERNAL_API_URL=http://127.0.0.1:3000
+SIM_SERVICE_TOKEN=replace-with-the-same-token-as-SIM-HERMES_SERVICE_TOKEN
+```
+
+## Current Modes
+
+- `read_only`: reads canvas summaries and selected node details through SIM Local Canvas Agent Runtime.
+- `propose`: asks SIM to produce a proposal summary without writing to the canvas.
+- `apply_after_confirm`: intentionally not enabled yet; SIM must own confirmation, patch execution, and verification.
+
+## Boundaries
+
+- Hermes must not connect to the SIM database.
+- Hermes must not create low-level workflow operations.
+- Hermes must not publish SIM team or organization skills directly.
+- SIM re-checks user/workspace/workflow permissions on every tool call.

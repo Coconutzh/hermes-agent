@@ -1,0 +1,10 @@
+name: sim
+version: 0.1.0
+description: "SIM integration tools. Provides a controlled bridge from Hermes to SIM internal canvas-agent APIs."
+author: SIM
+kind: standalone
+requires_env:
+  - SIM_INTERNAL_API_URL
+  - SIM_SERVICE_TOKEN
+provides_tools:
+  - sim_canvas_agent_run
