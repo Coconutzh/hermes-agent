@@ -112,7 +112,41 @@ def gui_toolset_label(label: str) -> str:
 # `hermes tools` → X (Twitter) Search setup walks users through credential
 # setup. The tool's check_fn means the schema still won't appear to the
 # model if the credential later goes missing or expires.
-_DEFAULT_OFF_TOOLSETS = {"moa", "homeassistant", "spotify", "discord", "discord_admin", "video", "video_gen", "x_search"}
+_DEFAULT_OFF_TOOLSETS = {
+    "moa",
+    "homeassistant",
+    "spotify",
+    "discord",
+    "discord_admin",
+    "video",
+    "video_gen",
+    "x_search",
+    "sim",
+}
+_SIM_API_SERVER_DEFAULT_TOOLSETS = ("sim", "memory", "skills", "session_search")
+
+
+def _config_enables_plugin(config: dict, *names: str) -> bool:
+    """Return True when config.yaml explicitly enables one of ``names``."""
+    plugins_cfg = config.get("plugins") if isinstance(config, dict) else None
+    if not isinstance(plugins_cfg, dict):
+        return False
+    enabled = plugins_cfg.get("enabled")
+    if not isinstance(enabled, list):
+        return False
+    return any(str(item) in names for item in enabled)
+
+
+def _default_toolsets_for_platform(config: dict, platform: str) -> List[str]:
+    """Return the platform default toolset list, with SIM API safety applied."""
+    if platform == "api_server" and _config_enables_plugin(config, "sim"):
+        return list(_SIM_API_SERVER_DEFAULT_TOOLSETS)
+
+    plat_info = PLATFORMS.get(platform)
+    if plat_info:
+        return [plat_info["default_toolset"]]
+    # Plugin platform — derive toolset name from platform key
+    return [f"hermes-{platform}"]
 
 
 def _xai_credentials_present() -> bool:
@@ -1298,13 +1332,7 @@ def _get_platform_tools(
     toolset_names = platform_toolsets.get(platform)
 
     if toolset_names is None or not isinstance(toolset_names, list):
-        plat_info = PLATFORMS.get(platform)
-        if plat_info:
-            default_ts = plat_info["default_toolset"]
-        else:
-            # Plugin platform — derive toolset name from platform key
-            default_ts = f"hermes-{platform}"
-        toolset_names = [default_ts]
+        toolset_names = _default_toolsets_for_platform(config, platform)
 
     # YAML may parse bare numeric names (e.g. ``12306:``) as int.
     # Normalise to str so downstream sorted() never mixes types.

@@ -427,8 +427,6 @@ TOOLSETS = {
             "cronjob",
             # Home Assistant smart home control (gated on HASS_TOKEN via check_fn)
             "ha_list_entities", "ha_get_state", "ha_list_services", "ha_call_service",
-            # SIM control-plane bridge (gated by the sim plugin and env)
-            "sim_canvas_agent_run", "sim_skill_proposal_run",
 
         ],
         "includes": []

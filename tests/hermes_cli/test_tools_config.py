@@ -80,6 +80,42 @@ def test_get_platform_tools_uses_default_when_platform_not_configured():
     assert enabled.isdisjoint(_DEFAULT_OFF_TOOLSETS)
 
 
+def test_plugin_sim_toolset_is_default_off_for_regular_platforms():
+    config = {}
+
+    with patch("hermes_cli.tools_config._get_plugin_toolset_keys", return_value={"sim"}):
+        enabled = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
+
+    assert "sim" not in enabled
+
+
+def test_api_server_uses_safe_sim_default_when_sim_plugin_enabled():
+    config = {"plugins": {"enabled": ["sim"]}}
+
+    with patch("hermes_cli.tools_config._get_plugin_toolset_keys", return_value={"sim"}):
+        enabled = _get_platform_tools(config, "api_server", include_default_mcp_servers=False)
+
+    assert {"sim", "memory", "skills", "session_search"}.issubset(enabled)
+    assert "terminal" not in enabled
+    assert "file" not in enabled
+    assert "code_execution" not in enabled
+    assert "browser" not in enabled
+    assert "delegation" not in enabled
+    assert "cronjob" not in enabled
+
+
+def test_api_server_explicit_toolsets_override_safe_sim_default():
+    config = {
+        "plugins": {"enabled": ["sim"]},
+        "platform_toolsets": {"api_server": ["web", "terminal"]},
+    }
+
+    with patch("hermes_cli.tools_config._get_plugin_toolset_keys", return_value={"sim"}):
+        enabled = _get_platform_tools(config, "api_server", include_default_mcp_servers=False)
+
+    assert enabled == {"web", "terminal"}
+
+
 def test_gui_toolset_label_strips_leading_emoji():
     assert gui_toolset_label("🔍 Web Search & Scraping") == "Web Search & Scraping"
     assert gui_toolset_label("👁️  Vision / Image Analysis") == "Vision / Image Analysis"

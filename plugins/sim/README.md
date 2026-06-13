@@ -37,6 +37,11 @@ process, code-execution, or unreviewed MCP toolsets to SIM traffic unless the
 Hermes container, audit policy, and approval workflow are ready for that
 expanded server boundary.
 
+When `plugins.enabled` contains `sim` and `platform_toolsets.api_server` is not
+set, Hermes falls back to the safe SIM API-server default above (`sim`, `memory`,
+`skills`, `session_search`). Keep the explicit config in production anyway so
+deployments remain reviewable and do not depend on implicit defaults.
+
 ## Current Modes
 
 - `read_only`: reads canvas summaries and selected node details through SIM Local Canvas Agent Runtime.

@@ -69,14 +69,14 @@ def test_register_exposes_only_controlled_sim_tools() -> None:
     assert all(entry["requires_env"] == ["SIM_INTERNAL_API_URL", "SIM_SERVICE_TOKEN"] for entry in registered)
 
 
-def test_static_toolsets_expose_both_sim_tools() -> None:
+def test_static_sim_toolset_exposes_both_tools_without_default_api_leak() -> None:
     assert set(resolve_toolset("sim")) == {
         "sim_canvas_agent_run",
         "sim_skill_proposal_run",
     }
     api_tools = set(resolve_toolset("hermes-api-server"))
-    assert "sim_canvas_agent_run" in api_tools
-    assert "sim_skill_proposal_run" in api_tools
+    assert "sim_canvas_agent_run" not in api_tools
+    assert "sim_skill_proposal_run" not in api_tools
 
 
 def test_requirements_need_sim_url_and_service_token(monkeypatch) -> None:
