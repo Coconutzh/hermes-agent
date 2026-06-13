@@ -30,6 +30,7 @@ from gateway.platforms.api_server import (
     ResponseStore,
     _IdempotencyCache,
     _derive_chat_session_id,
+    _hermes_git_commit,
     check_api_server_requirements,
     cors_middleware,
     security_headers_middleware,
@@ -48,6 +49,50 @@ class TestCheckRequirements:
     @patch("gateway.platforms.api_server.AIOHTTP_AVAILABLE", False)
     def test_returns_false_without_aiohttp(self):
         assert check_api_server_requirements() is False
+
+
+class TestHermesGitCommit:
+    def setup_method(self):
+        _hermes_git_commit.cache_clear()
+
+    def teardown_method(self):
+        _hermes_git_commit.cache_clear()
+
+    def test_prefers_deployment_env_commit(self, monkeypatch):
+        monkeypatch.setenv("HERMES_BUILD_COMMIT", "abc123def456")
+        with patch("gateway.platforms.api_server.subprocess.run") as run:
+            assert _hermes_git_commit() == "abc123def456"
+            run.assert_not_called()
+
+    def test_reads_source_checkout_commit(self, monkeypatch):
+        for name in (
+            "HERMES_BUILD_COMMIT",
+            "HERMES_GIT_COMMIT",
+            "HERMES_COMMIT",
+            "SOURCE_VERSION",
+            "SOURCE_COMMIT",
+            "GIT_COMMIT",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+        result = MagicMock(returncode=0, stdout="deadbeef1234\n")
+        with patch("gateway.platforms.api_server.subprocess.run", return_value=result) as run:
+            assert _hermes_git_commit() == "deadbeef1234"
+            run.assert_called_once()
+
+    def test_returns_unknown_when_commit_probe_fails(self, monkeypatch):
+        for name in (
+            "HERMES_BUILD_COMMIT",
+            "HERMES_GIT_COMMIT",
+            "HERMES_COMMIT",
+            "SOURCE_VERSION",
+            "SOURCE_COMMIT",
+            "GIT_COMMIT",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+        with patch("gateway.platforms.api_server.subprocess.run", side_effect=OSError("git missing")):
+            assert _hermes_git_commit() == "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -499,7 +544,7 @@ class TestHealthEndpoint:
 
     @pytest.mark.asyncio
     async def test_health_reports_version(self, adapter):
-        """GET /health must expose a non-empty version so orchestrators (e.g.
+        """GET /health must expose version and commit so orchestrators (e.g.
         AgentOS) can read the gateway version without scraping. Regression
         guard for the missing-version gap."""
         app = _create_app(adapter)
@@ -510,6 +555,9 @@ class TestHealthEndpoint:
             assert "version" in data
             assert isinstance(data["version"], str)
             assert data["version"] != ""
+            assert "commit" in data
+            assert isinstance(data["commit"], str)
+            assert data["commit"] != ""
 
     @pytest.mark.asyncio
     async def test_v1_health_alias_returns_ok(self, adapter):
@@ -522,6 +570,7 @@ class TestHealthEndpoint:
             assert data["status"] == "ok"
             assert data["platform"] == "hermes-agent"
             assert data.get("version")
+            assert data.get("commit")
 
 
 # ---------------------------------------------------------------------------
@@ -547,6 +596,8 @@ class TestHealthDetailedEndpoint:
                 data = await resp.json()
                 assert data["status"] == "ok"
                 assert data["platform"] == "hermes-agent"
+                assert data["version"]
+                assert data["commit"]
                 assert data["gateway_state"] == "running"
                 assert data["platforms"] == {"telegram": {"state": "connected"}}
                 assert data["active_agents"] == 2
@@ -661,6 +712,10 @@ class TestCapabilitiesEndpoint:
             data = await resp.json()
             assert data["object"] == "hermes.api_server.capabilities"
             assert data["platform"] == "hermes-agent"
+            assert isinstance(data["version"], str)
+            assert data["version"]
+            assert isinstance(data["commit"], str)
+            assert data["commit"]
             assert data["model"] == "hermes-agent"
             assert data["auth"]["type"] == "bearer"
             assert data["auth"]["required"] is False

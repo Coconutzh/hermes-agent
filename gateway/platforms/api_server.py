@@ -40,8 +40,10 @@ import os
 import socket as _socket
 import re
 import sqlite3
+import subprocess
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -82,6 +84,44 @@ def _hermes_version() -> str:
         return __version__
     except Exception:
         return "dev"
+
+
+@lru_cache(maxsize=1)
+def _hermes_git_commit() -> str:
+    """Return the running Hermes source commit, or "unknown" if unavailable.
+
+    Container builds can inject the commit via an environment variable. Source
+    checkouts fall back to ``git rev-parse``. This probe is cached and must
+    never make health checks fail.
+    """
+    for env_name in (
+        "HERMES_BUILD_COMMIT",
+        "HERMES_GIT_COMMIT",
+        "HERMES_COMMIT",
+        "SOURCE_VERSION",
+        "SOURCE_COMMIT",
+        "GIT_COMMIT",
+    ):
+        value = os.getenv(env_name, "").strip()
+        if value:
+            return value[:40]
+
+    try:
+        repo_root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=2,
+        )
+        commit = result.stdout.strip()
+        if result.returncode == 0 and commit:
+            return commit[:40]
+    except Exception:
+        pass
+
+    return "unknown"
 
 
 # Default settings
@@ -1084,7 +1124,12 @@ class APIServerAdapter(BasePlatformAdapter):
     async def _handle_health(self, request: "web.Request") -> "web.Response":
         """GET /health — simple health check."""
         return web.json_response(
-            {"status": "ok", "platform": "hermes-agent", "version": _hermes_version()}
+            {
+                "status": "ok",
+                "platform": "hermes-agent",
+                "version": _hermes_version(),
+                "commit": _hermes_git_commit(),
+            }
         )
 
     async def _handle_health_detailed(self, request: "web.Request") -> "web.Response":
@@ -1101,6 +1146,7 @@ class APIServerAdapter(BasePlatformAdapter):
             "status": "ok",
             "platform": "hermes-agent",
             "version": _hermes_version(),
+            "commit": _hermes_git_commit(),
             "gateway_state": runtime.get("gateway_state"),
             "platforms": runtime.get("platforms", {}),
             "active_agents": runtime.get("active_agents", 0),
@@ -1144,6 +1190,8 @@ class APIServerAdapter(BasePlatformAdapter):
         return web.json_response({
             "object": "hermes.api_server.capabilities",
             "platform": "hermes-agent",
+            "version": _hermes_version(),
+            "commit": _hermes_git_commit(),
             "model": self._model_name,
             "auth": {
                 "type": "bearer",
@@ -4274,8 +4322,13 @@ class APIServerAdapter(BasePlatformAdapter):
 
             self._mark_connected()
             logger.info(
-                "[%s] API server listening on http://%s:%d (model: %s)",
-                self.name, self._host, self._port, self._model_name,
+                "[%s] API server listening on http://%s:%d (model: %s, version: %s, commit: %s)",
+                self.name,
+                self._host,
+                self._port,
+                self._model_name,
+                _hermes_version(),
+                _hermes_git_commit(),
             )
             return True
 
