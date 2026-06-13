@@ -3421,6 +3421,35 @@ class TestSessionKeyHeader:
             assert call_kwargs["gateway_session_key"] == "webui:user-42"
 
     @pytest.mark.asyncio
+    async def test_chat_completions_passes_request_metadata_to_agent(self, auth_adapter):
+        """SIM callers need request metadata to reach tools via session context."""
+        mock_result = {"final_response": "ok", "messages": [], "api_calls": 1}
+        app = _create_app(auth_adapter)
+        metadata = {
+            "sim": {
+                "userId": "user-1",
+                "organizationId": "org-1",
+                "workspaceId": "workspace-1",
+                "workflowId": "workflow-1",
+            }
+        }
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(auth_adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+                mock_run.return_value = (mock_result, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+                resp = await cli.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer sk-secret"},
+                    json={
+                        "model": "hermes-agent",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "metadata": metadata,
+                    },
+                )
+        assert resp.status == 200
+        call_kwargs = mock_run.call_args.kwargs
+        assert call_kwargs["request_metadata"] == metadata
+
+    @pytest.mark.asyncio
     async def test_session_key_independent_of_session_id(self, auth_adapter):
         """Both headers coexist: key scopes memory, id scopes transcript."""
         mock_result = {"final_response": "ok", "messages": [], "api_calls": 1}
@@ -3555,6 +3584,36 @@ class TestSessionKeyHeader:
             assert resp.headers.get("X-Hermes-Session-Key") == "webui:chan-1"
             call_kwargs = mock_run.call_args.kwargs
             assert call_kwargs["gateway_session_key"] == "webui:chan-1"
+
+    @pytest.mark.asyncio
+    async def test_responses_endpoint_passes_request_metadata_to_agent(self, auth_adapter):
+        """Responses API must preserve SIM metadata for tool/session context."""
+        mock_result = {"final_response": "ok", "messages": [], "api_calls": 1}
+        app = _create_app(auth_adapter)
+        metadata = {
+            "sim": {
+                "userId": "user-1",
+                "organizationId": "org-1",
+                "workspaceId": "workspace-1",
+                "workflowId": "workflow-1",
+            }
+        }
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(auth_adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+                mock_run.return_value = (mock_result, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+                resp = await cli.post(
+                    "/v1/responses",
+                    headers={"Authorization": "Bearer sk-secret"},
+                    json={
+                        "model": "hermes-agent",
+                        "input": "hello",
+                        "metadata": metadata,
+                        "store": False,
+                    },
+                )
+        assert resp.status == 200
+        call_kwargs = mock_run.call_args.kwargs
+        assert call_kwargs["request_metadata"] == metadata
 
     @pytest.mark.asyncio
     async def test_capabilities_advertises_session_key_header(self, adapter):
