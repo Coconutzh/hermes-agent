@@ -48,6 +48,7 @@ deployments remain reviewable and do not depend on implicit defaults.
 
 - `read_only`: reads canvas summaries and selected node details through SIM Local Canvas Agent Runtime.
 - `propose`: asks SIM to produce a proposal summary without writing to the canvas. Mutating proposals return a `pendingActionId`.
+- `compile_patch`: sends a Hermes-structured canvas task plus `patch.operations` to SIM so SIM can validate and store it as a pending proposal without a second model-planning pass.
 - `apply_after_confirm`: executes a previously proposed action only when the user has confirmed and the tool call includes that exact `pendingActionId`; SIM still owns patch execution and verification.
 
 ## External Evidence Flow

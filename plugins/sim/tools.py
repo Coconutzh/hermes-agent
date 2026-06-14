@@ -22,7 +22,7 @@ AGENT_CODE_ENUM = [
     "production",
 ]
 
-ALLOWED_CANVAS_MODES = {"read_only", "propose", "apply_after_confirm"}
+ALLOWED_CANVAS_MODES = {"read_only", "propose", "compile_patch", "apply_after_confirm"}
 ALLOWED_HISTORY_QUERIES = {"recent_operations", "pending_actions", "operation_detail"}
 ALLOWED_SKILL_PROPOSAL_OPERATIONS = {
     "list_published",
@@ -93,8 +93,9 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
         "Call SIM's internal Local Canvas Agent Runtime through a controlled "
         "server-side API. Use this when the user asks about a SIM canvas or "
         "wants canvas-aware work. Use read_only for inspection, propose for "
-        "drafting changes, and apply_after_confirm only when the user has "
-        "confirmed a SIM pendingActionId returned by a prior proposal."
+        "drafting changes, compile_patch when you already have a concrete "
+        "structured patch task, and apply_after_confirm only when the user "
+        "has confirmed a SIM pendingActionId returned by a prior proposal."
     ),
     "parameters": {
         "type": "object",
@@ -130,7 +131,7 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
             },
             "mode": {
                 "type": "string",
-                "enum": ["read_only", "propose", "apply_after_confirm"],
+                "enum": ["read_only", "propose", "compile_patch", "apply_after_confirm"],
                 "description": "Canvas execution mode. apply_after_confirm requires a SIM pendingActionId from a prior proposal.",
                 "default": "read_only",
             },
@@ -146,6 +147,14 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
                     "SIM pending action id returned by a prior proposal. "
                     "Required for apply_after_confirm; never invent this value."
                 ),
+            },
+            "structuredTask": {
+                "type": "object",
+                "description": (
+                    "Structured SIM canvas task for compile_patch mode. Include goal, "
+                    "expectedChanges, constraints, and a concrete patch.operations array."
+                ),
+                "additionalProperties": True,
             },
             "traceId": {
                 "type": "string",
@@ -210,7 +219,7 @@ SIM_CANVAS_HISTORY_QUERY_SCHEMA: Dict[str, Any] = {
             },
             "mode": {
                 "type": "string",
-                "enum": ["read_only", "propose", "apply_after_confirm"],
+                "enum": ["read_only", "propose", "compile_patch", "apply_after_confirm"],
                 "description": "Optional canvas tool mode filter.",
             },
             "status": {
@@ -619,6 +628,10 @@ def _build_body(args: Dict[str, Any]) -> Dict[str, Any]:
     pending_action_id = args.get("pendingActionId")
     if isinstance(pending_action_id, str) and pending_action_id.strip():
         body["pendingActionId"] = pending_action_id.strip()
+
+    structured_task = args.get("structuredTask")
+    if isinstance(structured_task, dict):
+        body["structuredTask"] = structured_task
 
     selected = args.get("selectedNodeIds")
     if not isinstance(selected, list):
