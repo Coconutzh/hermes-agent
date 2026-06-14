@@ -5,6 +5,7 @@ This plugin exposes controlled SIM tools to Hermes. It is a bridge to SIM intern
 ## Tools
 
 - `sim_canvas_agent_run`: calls `POST /api/internal/hermes/canvas-agent/run` on the SIM backend.
+- `sim_canvas_history_query`: calls `POST /api/internal/hermes/canvas-history/query` on the SIM backend to read authoritative canvas operation audit/history.
 - `sim_skill_proposal_run`: calls `POST /api/internal/hermes/skill-proposals/run` on the SIM backend. It can list/read published SIM skills and create/submit/compare proposals, but cannot publish, enable, disable, or delete production skills.
 - `sim_external_evidence_prepare`: locally prepares extracted webpage, file, or pasted text as untrusted evidence. It returns bounded citation snippets plus prompt-injection and secret-risk flags. It does not call SIM internal APIs and does not store memory.
 
