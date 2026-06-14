@@ -8,5 +8,6 @@ requires_env:
   - SIM_SERVICE_TOKEN
 provides_tools:
   - sim_canvas_agent_run
+  - sim_canvas_history_query
   - sim_skill_proposal_run
   - sim_external_evidence_prepare

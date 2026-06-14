@@ -23,6 +23,7 @@ AGENT_CODE_ENUM = [
 ]
 
 ALLOWED_CANVAS_MODES = {"read_only", "propose", "apply_after_confirm"}
+ALLOWED_HISTORY_QUERIES = {"recent_operations", "pending_actions", "operation_detail"}
 ALLOWED_SKILL_PROPOSAL_OPERATIONS = {
     "list_published",
     "read",
@@ -161,6 +162,77 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
             },
         },
         "required": ["message"],
+        "additionalProperties": False,
+    },
+}
+
+SIM_CANVAS_HISTORY_QUERY_SCHEMA: Dict[str, Any] = {
+    "name": "sim_canvas_history_query",
+    "description": (
+        "Query SIM's authoritative canvas operation audit/history for the current "
+        "user, workspace, and workflow. Use this before answering what changed, "
+        "what was applied, whether a previous canvas operation succeeded, or "
+        "which pending canvas proposal exists. This reads SIM DB history; it "
+        "does not read current canvas state."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "userId": {
+                "type": "string",
+                "description": "Optional for local testing; production calls use server-side SIM metadata.",
+            },
+            "organizationId": {
+                "type": "string",
+                "description": "Optional SIM organization id for scoped audit history.",
+            },
+            "workspaceId": {
+                "type": "string",
+                "description": "Optional for local testing; production calls use server-side SIM metadata.",
+            },
+            "workflowId": {
+                "type": "string",
+                "description": "Optional for local testing; production calls use server-side SIM metadata.",
+            },
+            "chatId": {
+                "type": "string",
+                "description": "Optional SIM copilot chat id.",
+            },
+            "query": {
+                "type": "string",
+                "enum": ["recent_operations", "pending_actions", "operation_detail"],
+                "description": "History query to run.",
+                "default": "recent_operations",
+            },
+            "auditId": {
+                "type": "string",
+                "description": "Specific hermes_tool_call_audit id for operation_detail.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["read_only", "propose", "apply_after_confirm"],
+                "description": "Optional canvas tool mode filter.",
+            },
+            "status": {
+                "type": "string",
+                "enum": ["success", "error", "unauthenticated"],
+                "description": "Optional audit status filter.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum history rows to return, 1 to 50.",
+                "default": 10,
+            },
+            "traceId": {
+                "type": "string",
+                "description": "Optional distributed trace id to pass through to SIM.",
+            },
+            "hermesRunId": {
+                "type": "string",
+                "description": "Optional Hermes run/session id for SIM audit correlation.",
+            },
+        },
+        "required": [],
         "additionalProperties": False,
     },
 }
@@ -561,6 +633,27 @@ def _build_body(args: Dict[str, Any]) -> Dict[str, Any]:
     return body
 
 
+def _build_history_body(args: Dict[str, Any]) -> Dict[str, Any]:
+    context = _sim_context()
+    body: Dict[str, Any] = {
+        "userId": _context_string(context, "userId", args),
+        "workspaceId": _context_string(context, "workspaceId", args),
+        "workflowId": _context_string(context, "workflowId", args),
+        "query": str(args.get("query") or "recent_operations"),
+    }
+
+    for key in ("organizationId", "chatId", "auditId", "mode", "status", "traceId", "hermesRunId"):
+        value = context.get(key) if isinstance(context.get(key), str) else args.get(key)
+        if isinstance(value, str) and value.strip():
+            body[key] = value.strip()
+
+    limit = args.get("limit")
+    if isinstance(limit, int):
+        body["limit"] = limit
+
+    return body
+
+
 def _build_skill_body(args: Dict[str, Any]) -> Dict[str, Any]:
     context = _sim_context()
     body: Dict[str, Any] = {
@@ -631,6 +724,40 @@ def handle_sim_canvas_agent_run(args: Dict[str, Any], **_kw: Any) -> str:
         "/api/internal/hermes/canvas-agent/run",
         body,
         "sim_canvas_agent_run",
+    )
+
+
+def handle_sim_canvas_history_query(args: Dict[str, Any], **_kw: Any) -> str:
+    if not check_sim_requirements():
+        return _error("SIM_INTERNAL_API_URL and SIM_SERVICE_TOKEN must be configured")
+
+    query = str(args.get("query") or "recent_operations")
+    if query not in ALLOWED_HISTORY_QUERIES:
+        return _error(
+            "Unsupported SIM canvas history query",
+            query=query,
+            allowed=sorted(ALLOWED_HISTORY_QUERIES),
+            errorCode="SIM_HISTORY_QUERY_NOT_ALLOWED",
+        )
+    if query == "operation_detail" and not str(args.get("auditId") or "").strip():
+        return _error(
+            "operation_detail requires an auditId",
+            errorCode="SIM_HISTORY_AUDIT_ID_REQUIRED",
+        )
+
+    body = _build_history_body(args)
+    missing = [key for key in ("userId", "workspaceId", "workflowId") if not body.get(key)]
+    if missing:
+        return _error(
+            "SIM history request context is missing required fields",
+            missing=missing,
+            errorCode="SIM_CONTEXT_MISSING",
+        )
+
+    return _post_sim_internal(
+        "/api/internal/hermes/canvas-history/query",
+        body,
+        "sim_canvas_history_query",
     )
 
 
