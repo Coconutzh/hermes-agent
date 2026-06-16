@@ -116,8 +116,12 @@ def test_register_exposes_only_controlled_sim_tools() -> None:
         "sim_canvas_history_query",
         "sim_canvas_media_prepare",
         "sim_external_evidence_prepare",
+        "sim_presentation_artifact_upload",
     ]
     assert {entry["toolset"] for entry in registered} == {"sim"}
+    external_evidence = next(
+        entry for entry in registered if entry["name"] == "sim_external_evidence_prepare"
+    )
     env_gated = [
         entry
         for entry in registered
@@ -127,7 +131,7 @@ def test_register_exposes_only_controlled_sim_tools() -> None:
         entry["requires_env"] == ["SIM_INTERNAL_API_URL", "SIM_SERVICE_TOKEN"]
         for entry in env_gated
     )
-    assert "requires_env" not in registered[-1]
+    assert "requires_env" not in external_evidence
 
 
 def test_static_sim_toolset_exposes_both_tools_without_default_api_leak() -> None:
@@ -143,6 +147,7 @@ def test_static_sim_toolset_exposes_both_tools_without_default_api_leak() -> Non
         "sim_canvas_history_query",
         "sim_canvas_media_prepare",
         "sim_external_evidence_prepare",
+        "sim_presentation_artifact_upload",
     }
     api_tools = set(resolve_toolset("hermes-api-server"))
     assert "sim_canvas_agent_run" not in api_tools
@@ -156,6 +161,7 @@ def test_static_sim_toolset_exposes_both_tools_without_default_api_leak() -> Non
     assert "sim_canvas_history_query" not in api_tools
     assert "sim_canvas_media_prepare" not in api_tools
     assert "sim_external_evidence_prepare" not in api_tools
+    assert "sim_presentation_artifact_upload" not in api_tools
 
 
 def test_canvas_tool_schema_constrains_structured_patch_generation_protocol() -> None:
@@ -220,6 +226,12 @@ def test_canvas_task_propose_schema_exposes_business_level_task_not_patch() -> N
     ]
     assert task["additionalProperties"] is False
     assert "patch" not in task["properties"]
+    node_kind = task["properties"]["nodes"]["items"]["properties"]["kind"]
+    update_kind = task["properties"]["updates"]["items"]["properties"]["kindHint"]
+    assert "presentation" in node_kind["enum"]
+    assert "presentation" in update_kind["enum"]
+    assert "content.presentationPrompt" in task["description"]
+    assert "sim_presentation_artifact_upload" in task["description"]
     assert (
         task["properties"]["nodeRefs"]["items"]["oneOf"][1]["properties"]["type"][
             "const"

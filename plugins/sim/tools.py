@@ -542,9 +542,11 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                     "Business-level SIM canvas task. taskType must be one of "
                     "create_nodes, update_nodes, delete_nodes, connect_nodes, "
                     "reference_nodes, layout_nodes, create_chain, generate_outputs, or batch. "
-                    "Allowed node kinds are text, image, video, audio. Use content.imagePrompt, "
-                    "content.videoPrompt, content.audioPrompt, or content.textHtml/text for prompts/content. "
-                    "Use references for content relationships and generation.targets for real output generation."
+                    "Allowed node kinds are text, image, video, audio, presentation. Use content.imagePrompt, "
+                    "content.videoPrompt, content.audioPrompt, content.presentationPrompt, or "
+                    "content.textHtml/text for prompts/content. For PPT nodes, set "
+                    "content.presentationSlideCount and use references for source material; "
+                    "actual PPTX artifacts are uploaded with sim_presentation_artifact_upload."
                 ),
                 "properties": {
                     "taskType": {"type": "string", "enum": SIM_CANVAS_TASK_TYPE_ENUM},
@@ -571,7 +573,7 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                                 "nodeId": {"type": "string"},
                                 "kind": {
                                     "type": "string",
-                                    "enum": ["text", "image", "video", "audio"],
+                                    "enum": ["text", "image", "video", "audio", "presentation"],
                                 },
                                 "title": {"type": "string"},
                                 "content": {
@@ -607,7 +609,7 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                                 "title": {"type": "string"},
                                 "kindHint": {
                                     "type": "string",
-                                    "enum": ["text", "image", "video", "audio"],
+                                    "enum": ["text", "image", "video", "audio", "presentation"],
                                 },
                                 "content": {
                                     "type": "object",

@@ -344,7 +344,7 @@ TOOLSETS = {
         "includes": [],
     },
     "sim": {
-        "description": "SIM canvas, skill-proposal, and external-evidence integration tools",
+        "description": "SIM canvas, presentation artifact, skill-proposal, and external-evidence integration tools",
         "tools": [
             "sim_canvas_query",
             "sim_canvas_task_propose",
@@ -357,6 +357,7 @@ TOOLSETS = {
             "sim_canvas_history_query",
             "sim_canvas_media_prepare",
             "sim_external_evidence_prepare",
+            "sim_presentation_artifact_upload",
         ],
         "includes": [],
     },
