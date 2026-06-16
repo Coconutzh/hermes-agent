@@ -13,6 +13,7 @@ from plugins.sim.tools import (
     SIM_CANVAS_QUERY_SCHEMA,
     SIM_CANVAS_TASK_PROPOSE_SCHEMA,
     SIM_EXTERNAL_EVIDENCE_PREPARE_SCHEMA,
+    SIM_PRESENTATION_ARTIFACT_UPLOAD_SCHEMA,
     SIM_SKILL_PROPOSAL_RUN_SCHEMA,
     check_sim_requirements,
     handle_sim_canvas_apply_pending,
@@ -25,6 +26,7 @@ from plugins.sim.tools import (
     handle_sim_canvas_query,
     handle_sim_canvas_task_propose,
     handle_sim_external_evidence_prepare,
+    handle_sim_presentation_artifact_upload,
     handle_sim_skill_proposal_run,
 )
 
@@ -126,5 +128,14 @@ def register(ctx) -> None:
         toolset="sim",
         schema=SIM_EXTERNAL_EVIDENCE_PREPARE_SCHEMA,
         handler=handle_sim_external_evidence_prepare,
+        emoji="SIM",
+    )
+    ctx.register_tool(
+        name="sim_presentation_artifact_upload",
+        toolset="sim",
+        schema=SIM_PRESENTATION_ARTIFACT_UPLOAD_SCHEMA,
+        handler=handle_sim_presentation_artifact_upload,
+        check_fn=check_sim_requirements,
+        requires_env=["SIM_INTERNAL_API_URL", "SIM_SERVICE_TOKEN"],
         emoji="SIM",
     )
