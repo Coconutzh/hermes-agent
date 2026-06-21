@@ -357,6 +357,8 @@ TOOLSETS = {
             "sim_canvas_history_query",
             "sim_canvas_media_prepare",
             "sim_external_evidence_prepare",
+            "sim_presentation_generate_slide_images",
+            "sim_presentation_assemble_deck",
             "sim_presentation_artifact_upload",
         ],
         "includes": [],

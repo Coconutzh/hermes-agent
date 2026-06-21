@@ -1,6 +1,6 @@
 name: sim
 version: 0.1.0
-description: "SIM integration tools. Provides controlled bridges from Hermes to SIM internal canvas-agent and skill-proposal APIs plus local external-evidence preparation."
+description: "SIM integration tools. Provides controlled bridges from Hermes to SIM internal canvas-agent, presentation, and skill-proposal APIs plus local external-evidence preparation."
 author: SIM
 kind: standalone
 requires_env:
@@ -11,3 +11,6 @@ provides_tools:
   - sim_canvas_history_query
   - sim_skill_proposal_run
   - sim_external_evidence_prepare
+  - sim_presentation_generate_slide_images
+  - sim_presentation_assemble_deck
+  - sim_presentation_artifact_upload

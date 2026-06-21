@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -13,6 +14,8 @@ from plugins.sim import register
 from plugins.sim.tools import (
     SIM_CANVAS_AGENT_RUN_SCHEMA,
     SIM_CANVAS_TASK_PROPOSE_SCHEMA,
+    DEFAULT_PPT_IMAGE_BASE_URL,
+    DEFAULT_PPT_IMAGE_MODEL,
     check_sim_requirements,
     handle_sim_canvas_apply_pending,
     handle_sim_canvas_agent_run,
@@ -22,6 +25,8 @@ from plugins.sim.tools import (
     handle_sim_canvas_preview_discard,
     handle_sim_canvas_task_propose,
     handle_sim_external_evidence_prepare,
+    handle_sim_presentation_assemble_deck,
+    handle_sim_presentation_generate_slide_images,
     handle_sim_skill_proposal_run,
 )
 from toolsets import resolve_toolset
@@ -116,6 +121,8 @@ def test_register_exposes_only_controlled_sim_tools() -> None:
         "sim_canvas_history_query",
         "sim_canvas_media_prepare",
         "sim_external_evidence_prepare",
+        "sim_presentation_generate_slide_images",
+        "sim_presentation_assemble_deck",
         "sim_presentation_artifact_upload",
     ]
     assert {entry["toolset"] for entry in registered} == {"sim"}
@@ -147,6 +154,8 @@ def test_static_sim_toolset_exposes_both_tools_without_default_api_leak() -> Non
         "sim_canvas_history_query",
         "sim_canvas_media_prepare",
         "sim_external_evidence_prepare",
+        "sim_presentation_generate_slide_images",
+        "sim_presentation_assemble_deck",
         "sim_presentation_artifact_upload",
     }
     api_tools = set(resolve_toolset("hermes-api-server"))
@@ -161,6 +170,8 @@ def test_static_sim_toolset_exposes_both_tools_without_default_api_leak() -> Non
     assert "sim_canvas_history_query" not in api_tools
     assert "sim_canvas_media_prepare" not in api_tools
     assert "sim_external_evidence_prepare" not in api_tools
+    assert "sim_presentation_generate_slide_images" not in api_tools
+    assert "sim_presentation_assemble_deck" not in api_tools
     assert "sim_presentation_artifact_upload" not in api_tools
 
 
@@ -592,6 +603,108 @@ def test_canvas_media_prepare_exports_image_to_hermes_cache(monkeypatch) -> None
         "selectedNodeIds": ["image-1"],
     }
     assert "image-bytes" not in json.dumps(result)
+
+
+def test_presentation_generate_slide_images_injects_evolink_env_and_writes_jobs(
+    monkeypatch, tmp_path
+) -> None:
+    _configure_sim_env(monkeypatch)
+    skill_root = tmp_path / "codex-ppt"
+    scripts_dir = skill_root / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "image_gen.py").write_text("# image gen", encoding="utf-8")
+    (scripts_dir / "assemble_ppt.py").write_text("# assemble", encoding="utf-8")
+
+    monkeypatch.setenv("SIM_PPT_CODEX_SKILL_ROOT", str(skill_root))
+    monkeypatch.setenv("SIM_PPT_CODEX_PYTHON", "python-test")
+    monkeypatch.setenv("SIM_PPT_EVOLINK_API_KEY", "evolink-secret")
+    monkeypatch.setenv("EVOLINK_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    captured: dict[str, Any] = {}
+
+    def _run(command, **kwargs):
+        captured["command"] = command
+        captured["env"] = kwargs["env"]
+        out_dir = Path(command[command.index("--out-dir") + 1])
+        jobs_path = Path(command[command.index("--input") + 1])
+        for raw in jobs_path.read_text(encoding="utf-8").splitlines():
+            job = json.loads(raw)
+            (out_dir / job["out"]).write_bytes(b"png")
+        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _run)
+
+    project_dir = tmp_path / "deck"
+    result = json.loads(
+        handle_sim_presentation_generate_slide_images({
+            "title": "AI deck",
+            "projectDir": str(project_dir),
+            "slides": [
+                {"index": 1, "prompt": "cover prompt"},
+                {"index": 2, "prompt": "agenda prompt", "out": "agenda.jpeg"},
+            ],
+        })
+    )
+
+    assert result["success"] is True
+    assert result["backend"]["backend"] == "codex-ppt/scripts/image_gen.py"
+    assert result["backend"]["provider"] == "evolink"
+    assert result["backend"]["model"] == DEFAULT_PPT_IMAGE_MODEL
+    assert result["backend"]["baseUrl"] == DEFAULT_PPT_IMAGE_BASE_URL
+    assert captured["env"]["OPENAI_API_KEY"] == "evolink-secret"
+    assert captured["env"]["OPENAI_BASE_URL"] == DEFAULT_PPT_IMAGE_BASE_URL
+    assert captured["env"]["CODEX_PPT_IMAGE_MODEL"] == DEFAULT_PPT_IMAGE_MODEL
+    assert captured["env"]["PYTHONIOENCODING"] == "utf-8"
+    assert "--model" in captured["command"]
+    assert captured["command"][captured["command"].index("--model") + 1] == DEFAULT_PPT_IMAGE_MODEL
+    assert (project_dir / "prompts" / "jobs.jsonl").is_file()
+    assert (project_dir / "origin_image" / "slide_01.png").is_file()
+    assert (project_dir / "origin_image" / "slide_02.png").is_file()
+
+
+def test_presentation_assemble_deck_calls_codex_ppt_assembler(monkeypatch, tmp_path) -> None:
+    _configure_sim_env(monkeypatch)
+    skill_root = tmp_path / "codex-ppt"
+    scripts_dir = skill_root / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "image_gen.py").write_text("# image gen", encoding="utf-8")
+    (scripts_dir / "assemble_ppt.py").write_text("# assemble", encoding="utf-8")
+
+    project_dir = tmp_path / "deck"
+    origin_dir = project_dir / "origin_image"
+    origin_dir.mkdir(parents=True)
+    (origin_dir / "slide_01.png").write_bytes(b"png")
+
+    monkeypatch.setenv("SIM_PPT_CODEX_SKILL_ROOT", str(skill_root))
+    monkeypatch.setenv("SIM_PPT_CODEX_PYTHON", "python-test")
+
+    captured: dict[str, Any] = {}
+
+    def _run(command, **kwargs):
+        captured["command"] = command
+        captured["env"] = kwargs["env"]
+        base_dir = Path(command[2])
+        output_name = command[3]
+        pptx_path = base_dir / Path(output_name).stem / output_name
+        pptx_path.write_bytes(b"pptx")
+        return subprocess.CompletedProcess(command, 0, stdout="assembled", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _run)
+
+    result = json.loads(
+        handle_sim_presentation_assemble_deck(
+            {"projectDir": str(project_dir), "outputFileName": "wrong-name.pptx"}
+        )
+    )
+
+    assert result["success"] is True
+    assert result["pptxPath"] == str(project_dir / "deck.pptx")
+    assert result["coverImagePath"] == str(origin_dir / "slide_01.png")
+    assert captured["command"][1].endswith("assemble_ppt.py")
+    assert captured["command"][2] == str(tmp_path)
+    assert captured["command"][3] == "deck.pptx"
+    assert captured["env"]["PYTHONIOENCODING"] == "utf-8"
 
 
 def test_skill_proposal_tool_posts_proposal_operation(monkeypatch) -> None:

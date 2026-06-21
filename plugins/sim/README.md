@@ -8,13 +8,27 @@ This plugin exposes controlled SIM tools to Hermes. It is a bridge to SIM intern
 - `sim_canvas_history_query`: calls `POST /api/internal/hermes/canvas-history/query` on the SIM backend to read authoritative canvas operation audit/history.
 - `sim_skill_proposal_run`: calls `POST /api/internal/hermes/skill-proposals/run` on the SIM backend. It can list/read published SIM skills and create/submit/compare proposals, but cannot publish, enable, disable, or delete production skills.
 - `sim_external_evidence_prepare`: locally prepares extracted webpage, file, or pasted text as untrusted evidence. It returns bounded citation snippets plus prompt-injection and secret-risk flags. It does not call SIM internal APIs and does not store memory.
+- `sim_presentation_generate_slide_images`: locally calls `codex-ppt` `scripts/image_gen.py generate-batch` for SIM PPT slide images. It injects the Evolink `gpt-image-2` environment into only that subprocess.
+- `sim_presentation_assemble_deck`: locally calls `codex-ppt` `scripts/assemble_ppt.py` to assemble generated slide images into a `.pptx`.
+- `sim_presentation_artifact_upload`: uploads the generated `.pptx`, optional cover image, and manifest back to SIM workspace storage.
 
 ## Environment
 
 ```bash
 SIM_INTERNAL_API_URL=http://127.0.0.1:3000
 SIM_SERVICE_TOKEN=replace-with-the-same-token-as-SIM-HERMES_SERVICE_TOKEN
+SIM_PPT_CODEX_SKILL_ROOT=E:\project\codex-ppt-skill\skills\codex-ppt
+SIM_PPT_EVOLINK_API_KEY=replace-with-the-same-evolink-key-used-by-SIM
 ```
+
+`SIM_PPT_CODEX_SKILL_ROOT` is optional when `codex-ppt-skill` is checked out as
+a sibling of `hermes-agent-sim` or vendored under `vendor/codex-ppt-skill`, but
+setting it makes local development explicit. The PPT image tool injects
+`OPENAI_BASE_URL=https://api.evolink.ai/v1` and
+`CODEX_PPT_IMAGE_MODEL=gpt-image-2` only into the codex-ppt subprocess. It also
+falls back to `EVOLINK_API_KEY` and `CONTENT_IMAGE_GEMINI_API_KEY` for local
+reuse; prefer `SIM_PPT_EVOLINK_API_KEY` in production so the key scope is
+obvious.
 
 ## Enablement
 

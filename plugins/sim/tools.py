@@ -7,6 +7,8 @@ import copy
 import json
 import os
 import re
+import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -94,6 +96,17 @@ MAX_CITATIONS = 6
 MAX_PRESENTATION_PPTX_BYTES = 100 * 1024 * 1024
 MAX_PRESENTATION_COVER_BYTES = 20 * 1024 * 1024
 MAX_PRESENTATION_TEXT_CHARS = 200_000
+MAX_PRESENTATION_SLIDE_JOBS = 200
+MAX_PRESENTATION_SLIDE_PROMPT_CHARS = 80_000
+DEFAULT_PPT_IMAGE_BASE_URL = "https://api.evolink.ai/v1"
+DEFAULT_PPT_IMAGE_MODEL = "gpt-image-2"
+DEFAULT_PPT_IMAGE_SIZE = "2560x1440"
+DEFAULT_PPT_IMAGE_QUALITY = "medium"
+DEFAULT_PPT_IMAGE_CONCURRENCY = 3
+DEFAULT_PPT_IMAGE_MAX_ATTEMPTS = 3
+DEFAULT_PPT_COMMAND_TIMEOUT_SECONDS = 60 * 60
+PPT_BACKEND_LABEL = "codex-ppt/scripts/image_gen.py"
+PPT_PROVIDER_LABEL = "evolink"
 
 PROMPT_INJECTION_PATTERNS = [
     (
@@ -1055,6 +1068,22 @@ SIM_PRESENTATION_ARTIFACT_UPLOAD_SCHEMA: Dict[str, Any] = {
                 "type": "string",
                 "description": "Concrete visual style brief used for generation.",
             },
+            "imageBackend": {
+                "type": "string",
+                "description": "Image backend label used for slide generation.",
+            },
+            "imageProvider": {
+                "type": "string",
+                "description": "Image provider used for slide generation.",
+            },
+            "imageModel": {
+                "type": "string",
+                "description": "Image model used for slide generation.",
+            },
+            "imageBaseUrl": {
+                "type": "string",
+                "description": "Image API base URL used for slide generation.",
+            },
             "source": {
                 "type": "string",
                 "description": "Generation source label.",
@@ -1074,6 +1103,148 @@ SIM_PRESENTATION_ARTIFACT_UPLOAD_SCHEMA: Dict[str, Any] = {
             },
         },
         "required": ["title", "pptxPath"],
+        "additionalProperties": False,
+    },
+}
+
+SIM_PRESENTATION_SLIDE_IMAGES_GENERATE_SCHEMA: Dict[str, Any] = {
+    "name": "sim_presentation_generate_slide_images",
+    "description": (
+        "Generate all slide images for a SIM presentation by calling the "
+        "codex-ppt CLI/API fallback script `scripts/image_gen.py generate-batch`. "
+        "This tool is fixed to Evolink gpt-image-2 through subprocess environment "
+        "injection. Use this instead of Hermes built-in image_generate for SIM PPT "
+        "jobs. Intermediate images are internal artifacts; do not create canvas "
+        "image nodes for them."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "title": {
+                "type": "string",
+                "description": "Human-readable presentation title used to name the local project.",
+            },
+            "deckName": {
+                "type": "string",
+                "description": "Optional filesystem-safe deck folder name; title is used when omitted.",
+            },
+            "projectDir": {
+                "type": "string",
+                "description": "Optional existing/new codex-ppt project directory. Defaults to Hermes cache.",
+            },
+            "slides": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_PRESENTATION_SLIDE_JOBS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "index": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_PRESENTATION_SLIDE_JOBS,
+                            "description": "1-based slide index.",
+                        },
+                        "prompt": {
+                            "type": "string",
+                            "description": "Complete image prompt for this full-slide image.",
+                        },
+                        "out": {
+                            "type": "string",
+                            "description": (
+                                "Reserved output hint. The tool normalizes files to slide_XX.png "
+                                "so assemble_ppt.py can include them."
+                            ),
+                        },
+                        "fields": {
+                            "type": "object",
+                            "description": "Optional image_gen.py prompt augmentation fields.",
+                            "additionalProperties": True,
+                        },
+                    },
+                    "required": ["index", "prompt"],
+                    "additionalProperties": False,
+                },
+                "description": "Per-slide full-page image prompts.",
+            },
+            "size": {
+                "type": "string",
+                "description": "Image size. Defaults to 2560x1440 for 16:9 PPT slides.",
+                "default": DEFAULT_PPT_IMAGE_SIZE,
+            },
+            "quality": {
+                "type": "string",
+                "enum": ["low", "medium", "high", "auto"],
+                "description": "gpt-image-2 quality tier.",
+                "default": DEFAULT_PPT_IMAGE_QUALITY,
+            },
+            "concurrency": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 25,
+                "description": "Concurrent image jobs. Defaults to 3 to avoid provider rate limits.",
+                "default": DEFAULT_PPT_IMAGE_CONCURRENCY,
+            },
+            "maxAttempts": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10,
+                "description": "Retry attempts for transient image API failures.",
+                "default": DEFAULT_PPT_IMAGE_MAX_ATTEMPTS,
+            },
+            "force": {
+                "type": "boolean",
+                "description": "Overwrite existing slide images.",
+                "default": True,
+            },
+            "traceId": {
+                "type": "string",
+                "description": "Optional distributed trace id for logs and returned manifest.",
+            },
+        },
+        "required": ["slides"],
+        "additionalProperties": False,
+    },
+}
+
+SIM_PRESENTATION_DECK_ASSEMBLE_SCHEMA: Dict[str, Any] = {
+    "name": "sim_presentation_assemble_deck",
+    "description": (
+        "Assemble a codex-ppt image-based deck by calling `scripts/assemble_ppt.py`. "
+        "Use this after sim_presentation_generate_slide_images and before "
+        "sim_presentation_artifact_upload."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "projectDir": {
+                "type": "string",
+                "description": "codex-ppt project directory containing origin_image/slide_XX.png.",
+            },
+            "title": {
+                "type": "string",
+                "description": "Human-readable deck title. Used when outputFileName is omitted.",
+            },
+            "deckName": {
+                "type": "string",
+                "description": "Optional deck folder/output stem.",
+            },
+            "outputFileName": {
+                "type": "string",
+                "description": "Optional .pptx output filename. Defaults to deckName/title/project folder name.",
+            },
+            "aspectRatio": {
+                "type": "string",
+                "enum": ["16:9", "4:3"],
+                "description": "PowerPoint slide aspect ratio.",
+                "default": "16:9",
+            },
+            "traceId": {
+                "type": "string",
+                "description": "Optional distributed trace id for returned manifest.",
+            },
+        },
+        "required": ["projectDir"],
         "additionalProperties": False,
     },
 }
@@ -1721,6 +1892,451 @@ def _read_optional_text_artifact(raw_path: Any, root: Path, label: str) -> str:
     return content[:MAX_PRESENTATION_TEXT_CHARS]
 
 
+def _clip_command_output(value: str, max_chars: int = 8000) -> str:
+    value = value.strip()
+    if len(value) <= max_chars:
+        return value
+    return value[:max_chars] + "\n...[truncated]"
+
+
+def _first_env_value(*names: str) -> tuple[str, str]:
+    for name in names:
+        value = os.getenv(name)
+        if isinstance(value, str) and value.strip():
+            return name, value.strip()
+    return "", ""
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _resolve_codex_ppt_skill_root() -> Path:
+    configured = os.getenv("SIM_PPT_CODEX_SKILL_ROOT")
+    candidates = []
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    candidates.extend(
+        [
+            _repo_root() / "vendor" / "codex-ppt-skill" / "skills" / "codex-ppt",
+            _repo_root().parent / "codex-ppt-skill" / "skills" / "codex-ppt",
+        ]
+    )
+
+    for candidate in candidates:
+        root = candidate.resolve()
+        if (root / "scripts" / "image_gen.py").is_file() and (
+            root / "scripts" / "assemble_ppt.py"
+        ).is_file():
+            return root
+
+    searched = [str(path) for path in candidates]
+    raise ValueError(
+        "codex-ppt skill root not found. Set SIM_PPT_CODEX_SKILL_ROOT to "
+        "the directory containing SKILL.md. Searched: "
+        + ", ".join(searched)
+    )
+
+
+def _codex_ppt_runtime_home() -> Path:
+    return Path(os.getenv("CODEX_PPT_HOME", "~/.codex-ppt-skill")).expanduser()
+
+
+def _codex_ppt_venv_python() -> Path:
+    home = _codex_ppt_runtime_home()
+    if os.name == "nt":
+        return home / ".venv" / "Scripts" / "python.exe"
+    return home / ".venv" / "bin" / "python"
+
+
+def _run_subprocess(
+    command: List[str],
+    *,
+    cwd: Path,
+    env: Dict[str, str],
+    timeout: int = DEFAULT_PPT_COMMAND_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    child_env = dict(env)
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
+    kwargs: Dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": child_env,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "check": False,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(command, **kwargs)
+
+
+def _resolve_codex_ppt_python(skill_root: Path) -> str:
+    configured = os.getenv("SIM_PPT_CODEX_PYTHON")
+    if configured:
+        return configured
+
+    runtime_python = _codex_ppt_venv_python()
+    if runtime_python.is_file():
+        return str(runtime_python)
+
+    auto_bootstrap = os.getenv("SIM_PPT_AUTO_BOOTSTRAP", "1").strip().lower()
+    if auto_bootstrap not in {"0", "false", "no"}:
+        bootstrap = skill_root / "scripts" / "codex_ppt_runtime.py"
+        result = _run_subprocess(
+            [sys.executable, str(bootstrap), "bootstrap"],
+            cwd=skill_root,
+            env=os.environ.copy(),
+            timeout=15 * 60,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "Failed to bootstrap codex-ppt runtime: "
+                + _clip_command_output(result.stderr or result.stdout)
+            )
+        if runtime_python.is_file():
+            return str(runtime_python)
+
+    return sys.executable
+
+
+def _build_codex_ppt_image_env() -> tuple[Dict[str, str], Dict[str, str]]:
+    key_source, api_key = _first_env_value(
+        "SIM_PPT_EVOLINK_API_KEY",
+        "EVOLINK_API_KEY",
+        "CONTENT_IMAGE_GEMINI_API_KEY",
+    )
+    if not api_key:
+        raise ValueError(
+            "Missing Evolink key for SIM PPT generation. Set SIM_PPT_EVOLINK_API_KEY "
+            "or reuse the existing EVOLINK_API_KEY/CONTENT_IMAGE_GEMINI_API_KEY."
+        )
+
+    child_env = os.environ.copy()
+    child_env.update(
+        {
+            "OPENAI_API_KEY": api_key,
+            "OPENAI_BASE_URL": DEFAULT_PPT_IMAGE_BASE_URL,
+            "CODEX_PPT_IMAGE_MODEL": DEFAULT_PPT_IMAGE_MODEL,
+        }
+    )
+    return child_env, {
+        "backend": PPT_BACKEND_LABEL,
+        "provider": PPT_PROVIDER_LABEL,
+        "baseUrl": DEFAULT_PPT_IMAGE_BASE_URL,
+        "model": DEFAULT_PPT_IMAGE_MODEL,
+        "apiKeySource": key_source,
+    }
+
+
+def _sim_presentation_cache_dir() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home()) / "cache" / "sim_presentations"
+    except Exception:
+        return (
+            Path(os.getenv("HERMES_HOME") or (Path.home() / ".hermes"))
+            / "cache"
+            / "sim_presentations"
+        )
+
+
+def _normalize_deck_name(args: Dict[str, Any]) -> str:
+    raw = str(args.get("deckName") or args.get("title") or "presentation")
+    return _safe_path_component(raw, "presentation")
+
+
+def _resolve_presentation_project_dir_for_generation(args: Dict[str, Any]) -> Path:
+    raw_project_dir = str(args.get("projectDir") or "").strip()
+    if raw_project_dir:
+        project_dir = Path(raw_project_dir).expanduser()
+        if not project_dir.is_absolute():
+            project_dir = Path.cwd() / project_dir
+        return project_dir.resolve()
+
+    work_dir = Path(os.getenv("SIM_PPT_WORK_DIR") or _sim_presentation_cache_dir()).expanduser()
+    deck_name = _normalize_deck_name(args)
+    return (work_dir / f"{deck_name}-{uuid.uuid4().hex[:8]}").resolve()
+
+
+def _slide_output_name(_slide: Dict[str, Any], index: int) -> str:
+    return f"slide_{index:02d}.png"
+
+
+def _prepare_slide_jobs(args: Dict[str, Any], project_dir: Path) -> Dict[str, Any]:
+    slides = args.get("slides")
+    if not isinstance(slides, list) or not slides:
+        raise ValueError("slides must be a non-empty array")
+    if len(slides) > MAX_PRESENTATION_SLIDE_JOBS:
+        raise ValueError(f"slides cannot exceed {MAX_PRESENTATION_SLIDE_JOBS}")
+
+    prompts_dir = project_dir / "prompts"
+    origin_dir = project_dir / "origin_image"
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    origin_dir.mkdir(parents=True, exist_ok=True)
+
+    jobs = []
+    seen_indexes = set()
+    for raw_slide in slides:
+        if not isinstance(raw_slide, dict):
+            raise ValueError("each slide must be an object")
+        index = raw_slide.get("index")
+        if not isinstance(index, int) or index < 1 or index > MAX_PRESENTATION_SLIDE_JOBS:
+            raise ValueError("each slide index must be a 1-based integer")
+        if index in seen_indexes:
+            raise ValueError(f"duplicate slide index: {index}")
+        seen_indexes.add(index)
+
+        prompt = str(raw_slide.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError(f"slide {index} prompt is required")
+        if len(prompt) > MAX_PRESENTATION_SLIDE_PROMPT_CHARS:
+            raise ValueError(f"slide {index} prompt exceeds the maximum length")
+
+        out_name = _slide_output_name(raw_slide, index)
+        job: Dict[str, Any] = {
+            "prompt": prompt,
+            "out": out_name,
+        }
+        fields = raw_slide.get("fields")
+        if isinstance(fields, dict):
+            job["fields"] = fields
+        jobs.append((index, job))
+
+        (prompts_dir / f"slide_{index:02d}.json").write_text(
+            json.dumps({"index": index, **job}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    jobs.sort(key=lambda item: item[0])
+    jobs_path = prompts_dir / "jobs.jsonl"
+    jobs_path.write_text(
+        "\n".join(json.dumps(job, ensure_ascii=False) for _index, job in jobs) + "\n",
+        encoding="utf-8",
+    )
+
+    slide_paths = [
+        {
+            "index": index,
+            "imagePath": str((origin_dir / job["out"]).resolve()),
+            "promptPath": str((prompts_dir / f"slide_{index:02d}.json").resolve()),
+        }
+        for index, job in jobs
+    ]
+    return {
+        "jobsPath": jobs_path,
+        "originImageDir": origin_dir,
+        "slidePaths": slide_paths,
+    }
+
+
+def _positive_int_arg(args: Dict[str, Any], key: str, default: int, maximum: int) -> int:
+    value = args.get(key)
+    if isinstance(value, int):
+        if 1 <= value <= maximum:
+            return value
+        raise ValueError(f"{key} must be between 1 and {maximum}")
+    return default
+
+
+def handle_sim_presentation_generate_slide_images(args: Dict[str, Any], **_kw: Any) -> str:
+    try:
+        skill_root = _resolve_codex_ppt_skill_root()
+        python_exe = _resolve_codex_ppt_python(skill_root)
+        child_env, backend = _build_codex_ppt_image_env()
+        project_dir = _resolve_presentation_project_dir_for_generation(args)
+        prepared = _prepare_slide_jobs(args, project_dir)
+
+        size = str(args.get("size") or DEFAULT_PPT_IMAGE_SIZE)
+        quality = str(args.get("quality") or DEFAULT_PPT_IMAGE_QUALITY)
+        concurrency = _positive_int_arg(args, "concurrency", DEFAULT_PPT_IMAGE_CONCURRENCY, 25)
+        max_attempts = _positive_int_arg(
+            args,
+            "maxAttempts",
+            DEFAULT_PPT_IMAGE_MAX_ATTEMPTS,
+            10,
+        )
+
+        command = [
+            python_exe,
+            str(skill_root / "scripts" / "image_gen.py"),
+            "generate-batch",
+            "--input",
+            str(prepared["jobsPath"]),
+            "--out-dir",
+            str(prepared["originImageDir"]),
+            "--model",
+            DEFAULT_PPT_IMAGE_MODEL,
+            "--size",
+            size,
+            "--quality",
+            quality,
+            "--concurrency",
+            str(concurrency),
+            "--max-attempts",
+            str(max_attempts),
+        ]
+        if args.get("force") is not False:
+            command.append("--force")
+
+        result = _run_subprocess(command, cwd=skill_root, env=child_env)
+        if result.returncode != 0:
+            return _error(
+                "codex-ppt slide image generation failed",
+                errorCode="SIM_PRESENTATION_IMAGE_GENERATION_FAILED",
+                backend=backend,
+                projectDir=str(project_dir),
+                stdout=_clip_command_output(result.stdout),
+                stderr=_clip_command_output(result.stderr),
+            )
+
+        missing = [
+            item["imagePath"]
+            for item in prepared["slidePaths"]
+            if not Path(item["imagePath"]).is_file()
+        ]
+        if missing:
+            return _error(
+                "codex-ppt image generation completed but some slide images are missing",
+                errorCode="SIM_PRESENTATION_IMAGE_MISSING",
+                missing=missing,
+                backend=backend,
+                projectDir=str(project_dir),
+                stdout=_clip_command_output(result.stdout),
+                stderr=_clip_command_output(result.stderr),
+            )
+
+        return _json(
+            {
+                "success": True,
+                "projectDir": str(project_dir),
+                "jobsPath": str(prepared["jobsPath"]),
+                "originImageDir": str(prepared["originImageDir"]),
+                "slides": prepared["slidePaths"],
+                "slideCount": len(prepared["slidePaths"]),
+                "size": size,
+                "quality": quality,
+                "concurrency": concurrency,
+                "backend": backend,
+                "stdout": _clip_command_output(result.stdout, 2000),
+                "stderr": _clip_command_output(result.stderr, 4000),
+                "traceId": args.get("traceId") or None,
+                "nextStep": (
+                    "Call sim_presentation_assemble_deck with projectDir, then call "
+                    "sim_presentation_artifact_upload with the returned pptxPath and coverImagePath."
+                ),
+            }
+        )
+    except Exception as exc:
+        return _error(
+            f"Invalid SIM presentation image generation request: {exc}",
+            errorCode="SIM_PRESENTATION_IMAGE_GENERATION_INVALID",
+        )
+
+
+def _resolve_assemble_project_dir(raw: Any) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("projectDir is required")
+    project_dir = Path(raw).expanduser()
+    if not project_dir.is_absolute():
+        project_dir = Path.cwd() / project_dir
+    project_dir = project_dir.resolve()
+    if not project_dir.is_dir():
+        raise ValueError(f"projectDir does not exist: {project_dir}")
+    if not (project_dir / "origin_image").is_dir():
+        raise ValueError("projectDir must contain origin_image")
+    return project_dir
+
+
+def _assemble_output_name(args: Dict[str, Any], project_dir: Path) -> str:
+    raw = str(args.get("outputFileName") or "").strip()
+    if raw:
+        candidate = Path(raw).name
+        if not candidate.lower().endswith(".pptx"):
+            candidate += ".pptx"
+        if Path(candidate).stem == project_dir.name:
+            return candidate
+    return f"{project_dir.name}.pptx"
+
+
+def handle_sim_presentation_assemble_deck(args: Dict[str, Any], **_kw: Any) -> str:
+    try:
+        skill_root = _resolve_codex_ppt_skill_root()
+        python_exe = _resolve_codex_ppt_python(skill_root)
+        project_dir = _resolve_assemble_project_dir(args.get("projectDir"))
+        output_name = _assemble_output_name(args, project_dir)
+        aspect_ratio = str(args.get("aspectRatio") or "16:9")
+        if aspect_ratio not in {"16:9", "4:3"}:
+            raise ValueError("aspectRatio must be 16:9 or 4:3")
+
+        command = [
+            python_exe,
+            str(skill_root / "scripts" / "assemble_ppt.py"),
+            str(project_dir.parent),
+            output_name,
+            "--aspect-ratio",
+            aspect_ratio,
+        ]
+        result = _run_subprocess(command, cwd=skill_root, env=os.environ.copy())
+        pptx_path = project_dir / output_name
+        if result.returncode != 0:
+            return _error(
+                "codex-ppt deck assembly failed",
+                errorCode="SIM_PRESENTATION_ASSEMBLY_FAILED",
+                projectDir=str(project_dir),
+                stdout=_clip_command_output(result.stdout),
+                stderr=_clip_command_output(result.stderr),
+            )
+        if not pptx_path.is_file():
+            return _error(
+                "codex-ppt deck assembly completed but no PPTX was produced",
+                errorCode="SIM_PRESENTATION_PPTX_MISSING",
+                projectDir=str(project_dir),
+                expectedPptxPath=str(pptx_path),
+                stdout=_clip_command_output(result.stdout),
+                stderr=_clip_command_output(result.stderr),
+            )
+
+        cover_path = project_dir / "origin_image" / "slide_01.png"
+        backend = {
+            "backend": PPT_BACKEND_LABEL,
+            "provider": PPT_PROVIDER_LABEL,
+            "baseUrl": DEFAULT_PPT_IMAGE_BASE_URL,
+            "model": DEFAULT_PPT_IMAGE_MODEL,
+        }
+        return _json(
+            {
+                "success": True,
+                "projectDir": str(project_dir),
+                "pptxPath": str(pptx_path),
+                "coverImagePath": str(cover_path) if cover_path.is_file() else None,
+                "outlinePath": str(project_dir / "outline.md")
+                if (project_dir / "outline.md").is_file()
+                else None,
+                "speechPath": str(project_dir / "speech.md")
+                if (project_dir / "speech.md").is_file()
+                else None,
+                "aspectRatio": aspect_ratio,
+                "backend": backend,
+                "stdout": _clip_command_output(result.stdout, 2000),
+                "stderr": _clip_command_output(result.stderr, 4000),
+                "traceId": args.get("traceId") or None,
+                "nextStep": (
+                    "Call sim_presentation_artifact_upload with projectDir, pptxPath, "
+                    "coverImagePath, slideCount, selectedStyle, and image backend fields."
+                ),
+            }
+        )
+    except Exception as exc:
+        return _error(
+            f"Invalid SIM presentation assembly request: {exc}",
+            errorCode="SIM_PRESENTATION_ASSEMBLY_INVALID",
+        )
+
+
 def _build_presentation_artifact_body(args: Dict[str, Any]) -> Dict[str, Any]:
     context = _sim_context()
     raw_pptx_path = str(args.get("pptxPath") or "").strip()
@@ -1749,6 +2365,10 @@ def _build_presentation_artifact_body(args: Dict[str, Any]) -> Dict[str, Any]:
         "targetNodeId",
         "selectedStyle",
         "styleBrief",
+        "imageBackend",
+        "imageProvider",
+        "imageModel",
+        "imageBaseUrl",
         "traceId",
         "hermesRunId",
     ):
