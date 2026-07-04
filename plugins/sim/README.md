@@ -17,13 +17,16 @@ This plugin exposes controlled SIM tools to Hermes. It is a bridge to SIM intern
 ```bash
 SIM_INTERNAL_API_URL=http://127.0.0.1:3000
 SIM_SERVICE_TOKEN=replace-with-the-same-token-as-SIM-HERMES_SERVICE_TOKEN
-SIM_PPT_CODEX_SKILL_ROOT=E:\project\codex-ppt-skill\skills\codex-ppt
+SIM_PPT_CODEX_SKILL_ROOT=E:\project\hermes-agent-sim\plugins\sim\vendor\codex-ppt
 SIM_PPT_EVOLINK_API_KEY=replace-with-the-same-evolink-key-used-by-SIM
 ```
 
-`SIM_PPT_CODEX_SKILL_ROOT` is optional when `codex-ppt-skill` is checked out as
-a sibling of `hermes-agent-sim` or vendored under `vendor/codex-ppt-skill`, but
-setting it makes local development explicit. The PPT image tool injects
+`SIM_PPT_CODEX_SKILL_ROOT` is optional in the default repository layout because
+the plugin now looks for `plugins/sim/vendor/codex-ppt` first. Legacy sibling
+checkouts under `../codex-ppt-skill/skills/codex-ppt` and older vendored layouts
+under `vendor/codex-ppt-skill/skills/codex-ppt` are still accepted as fallback
+paths, but the in-repo `plugins/sim/vendor/codex-ppt` copy is the preferred
+location for centralized maintenance. The PPT image tool injects
 `OPENAI_BASE_URL=https://api.evolink.ai/v1` and
 `CODEX_PPT_IMAGE_MODEL=gpt-image-2` only into the codex-ppt subprocess. It also
 falls back to `EVOLINK_API_KEY` and `CONTENT_IMAGE_GEMINI_API_KEY` for local

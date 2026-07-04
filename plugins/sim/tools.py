@@ -1918,6 +1918,7 @@ def _resolve_codex_ppt_skill_root() -> Path:
         candidates.append(Path(configured).expanduser())
     candidates.extend(
         [
+            _repo_root() / "plugins" / "sim" / "vendor" / "codex-ppt",
             _repo_root() / "vendor" / "codex-ppt-skill" / "skills" / "codex-ppt",
             _repo_root().parent / "codex-ppt-skill" / "skills" / "codex-ppt",
         ]
