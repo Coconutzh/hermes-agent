@@ -13,6 +13,7 @@ from plugins.sim.tools import (
     SIM_CANVAS_QUERY_SCHEMA,
     SIM_CANVAS_TASK_PROPOSE_SCHEMA,
     SIM_PRESENTATION_DECK_ASSEMBLE_SCHEMA,
+    SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA,
     SIM_EXTERNAL_EVIDENCE_PREPARE_SCHEMA,
     SIM_PRESENTATION_ARTIFACT_UPLOAD_SCHEMA,
     SIM_PRESENTATION_SLIDE_IMAGES_GENERATE_SCHEMA,
@@ -30,6 +31,7 @@ from plugins.sim.tools import (
     handle_sim_external_evidence_prepare,
     handle_sim_presentation_assemble_deck,
     handle_sim_presentation_artifact_upload,
+    handle_sim_presentation_editable_runtime,
     handle_sim_presentation_generate_slide_images,
     handle_sim_skill_proposal_run,
 )
@@ -132,6 +134,13 @@ def register(ctx) -> None:
         toolset="sim",
         schema=SIM_EXTERNAL_EVIDENCE_PREPARE_SCHEMA,
         handler=handle_sim_external_evidence_prepare,
+        emoji="SIM",
+    )
+    ctx.register_tool(
+        name="sim_presentation_editable_runtime",
+        toolset="sim",
+        schema=SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA,
+        handler=handle_sim_presentation_editable_runtime,
         emoji="SIM",
     )
     ctx.register_tool(

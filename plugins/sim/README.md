@@ -8,6 +8,7 @@ This plugin exposes controlled SIM tools to Hermes. It is a bridge to SIM intern
 - `sim_canvas_history_query`: calls `POST /api/internal/hermes/canvas-history/query` on the SIM backend to read authoritative canvas operation audit/history.
 - `sim_skill_proposal_run`: calls `POST /api/internal/hermes/skill-proposals/run` on the SIM backend. It can list/read published SIM skills and create/submit/compare proposals, but cannot publish, enable, disable, or delete production skills.
 - `sim_external_evidence_prepare`: locally prepares extracted webpage, file, or pasted text as untrusted evidence. It returns bounded citation snippets plus prompt-injection and secret-risk flags. It does not call SIM internal APIs and does not store memory.
+- `sim_presentation_editable_runtime`: locally runs the vendored `image-to-editable-ppt` runtime (`editppt`) for editable PPT rebuild stages such as `prepare`, `next`, `status`, `record`, `reset`, `hints`, and `finalize`.
 - `sim_presentation_generate_slide_images`: locally calls `codex-ppt` `scripts/image_gen.py generate-batch` for SIM PPT slide images. It injects the Evolink `gpt-image-2` environment into only that subprocess.
 - `sim_presentation_assemble_deck`: locally calls `codex-ppt` `scripts/assemble_ppt.py` to assemble generated slide images into a `.pptx`.
 - `sim_presentation_artifact_upload`: uploads the generated `.pptx`, optional cover image, and manifest back to SIM workspace storage.
@@ -17,9 +18,17 @@ This plugin exposes controlled SIM tools to Hermes. It is a bridge to SIM intern
 ```bash
 SIM_INTERNAL_API_URL=http://127.0.0.1:3000
 SIM_SERVICE_TOKEN=replace-with-the-same-token-as-SIM-HERMES_SERVICE_TOKEN
+SIM_PPT_EDITABLE_SKILL_ROOT=E:\project\hermes-agent-sim\plugins\sim\vendor\image-to-editable-ppt
+SIM_PPT_EDITABLE_PYTHON=E:\project\hermes-agent-sim\.venv\Scripts\python.exe
 SIM_PPT_CODEX_SKILL_ROOT=E:\project\hermes-agent-sim\plugins\sim\vendor\codex-ppt
 SIM_PPT_EVOLINK_API_KEY=replace-with-the-same-evolink-key-used-by-SIM
 ```
+
+`SIM_PPT_EDITABLE_SKILL_ROOT` is optional in the default repository layout because
+the plugin now looks for `plugins/sim/vendor/image-to-editable-ppt` first. Set
+`SIM_PPT_EDITABLE_PYTHON` when the Hermes runtime Python does not already include
+the vendored CLI dependencies (`PyMuPDF`, `Pillow`, `openai`, `PyYAML`, `numpy`,
+`requests`).
 
 `SIM_PPT_CODEX_SKILL_ROOT` is optional in the default repository layout because
 the plugin now looks for `plugins/sim/vendor/codex-ppt` first. Legacy sibling

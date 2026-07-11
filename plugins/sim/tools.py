@@ -60,6 +60,7 @@ ALLOWED_CANVAS_TASK_TYPES = {
     "output_generate",
     "workflow_run",
     "layout_nodes",
+    "arrange_nodes",
     "batch",
     "preview_create",
     "preview_update",
@@ -105,6 +106,7 @@ DEFAULT_PPT_IMAGE_QUALITY = "medium"
 DEFAULT_PPT_IMAGE_CONCURRENCY = 3
 DEFAULT_PPT_IMAGE_MAX_ATTEMPTS = 3
 DEFAULT_PPT_COMMAND_TIMEOUT_SECONDS = 60 * 60
+DEFAULT_EDITABLE_PPT_COMMAND_TIMEOUT_SECONDS = 2 * 60 * 60
 PPT_BACKEND_LABEL = "codex-ppt/scripts/image_gen.py"
 PPT_PROVIDER_LABEL = "evolink"
 
@@ -289,6 +291,7 @@ SIM_CANVAS_TASK_TYPE_ENUM = [
     "output_generate",
     "workflow_run",
     "layout_nodes",
+    "arrange_nodes",
     "batch",
     "preview_create",
     "preview_update",
@@ -377,7 +380,7 @@ SIM_CANVAS_AGENT_RUN_SCHEMA: Dict[str, Any] = {
                     "expectedChanges, constraints, and a concrete patch.operations array. "
                     "constraints, expectedChanges, and userPreferences must be arrays of strings. "
                     "Patch operations are limited to create_node, update_node, delete_node, "
-                    "connect, add_content_reference, remove_content_reference, and layout_nodes. "
+                    "connect, add_content_reference, remove_content_reference, layout_nodes, and move_node. "
                     "Do not use generate_image as a patch operation. To generate an image, "
                     "create or update an image node with fields.aiPrompt, then include "
                     "generationTargets for that node; SIM will run canvas.generate_node_output "
@@ -526,8 +529,8 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
     "description": (
         "Create a SIM canvas change proposal through the narrow Canvas Task Gateway. "
         "Use this for all canvas writes: create/update/delete/connect/reference/layout/"
-        "generate/chain/batch. Do not pass raw SIM patch.operations here. Submit "
-        "business-level nodes, updates, references, layout, and generation targets; "
+        "arrange/generate/chain/batch. Do not pass raw SIM patch.operations here. Submit "
+        "business-level nodes, updates, references, layout, arrangement, and generation targets; "
         "SIM compiles, validates, stores a pendingActionId, and waits for user confirmation."
     ),
     "parameters": {
@@ -554,7 +557,7 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                 "description": (
                     "Business-level SIM canvas task. taskType must be one of "
                     "create_nodes, update_nodes, delete_nodes, connect_nodes, "
-                    "reference_nodes, layout_nodes, create_chain, generate_outputs, or batch. "
+                    "reference_nodes, layout_nodes, arrange_nodes, create_chain, generate_outputs, or batch. "
                     "Allowed node kinds are text, image, video, audio, presentation. Use content.imagePrompt, "
                     "content.videoPrompt, content.audioPrompt, content.presentationPrompt, or "
                     "content.textHtml/text for prompts/content. For PPT nodes, set "
@@ -693,6 +696,85 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                                 "type": "string",
                                 "enum": ["horizontal", "vertical", "grid"],
                             },
+                        },
+                        "additionalProperties": False,
+                    },
+                    "arrangement": {
+                        "type": "object",
+                        "properties": {
+                            "layoutMode": {
+                                "type": "string",
+                                "enum": ["absolute", "structured", "preset"],
+                            },
+                            "placements": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "node": {
+                                            "oneOf": [{"type": "string"}, SIM_NODE_REF_SCHEMA]
+                                        },
+                                        "x": {"type": "number"},
+                                        "y": {"type": "number"},
+                                    },
+                                    "required": ["node", "x", "y"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "zones": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "zoneId": {"type": "string"},
+                                        "origin": {
+                                            "type": "object",
+                                            "properties": {
+                                                "x": {"type": "number"},
+                                                "y": {"type": "number"},
+                                            },
+                                            "required": ["x", "y"],
+                                            "additionalProperties": False,
+                                        },
+                                        "columns": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "x": {"type": "number"},
+                                                    "nodeIds": {
+                                                        "type": "array",
+                                                        "items": {
+                                                            "oneOf": [
+                                                                {"type": "string"},
+                                                                SIM_NODE_REF_SCHEMA,
+                                                            ]
+                                                        },
+                                                    },
+                                                },
+                                                "required": ["x", "nodeIds"],
+                                                "additionalProperties": False,
+                                            },
+                                        },
+                                        "verticalGap": {"type": "number"},
+                                        "horizontalGap": {"type": "number"},
+                                    },
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "preset": {
+                                "type": "string",
+                                "enum": ["horizontal", "vertical", "grid"],
+                            },
+                            "targetNodeIds": {
+                                "type": "array",
+                                "items": {
+                                    "oneOf": [{"type": "string"}, SIM_NODE_REF_SCHEMA]
+                                },
+                            },
+                            "gapX": {"type": "number"},
+                            "gapY": {"type": "number"},
+                            "columns": {"type": "integer"},
                         },
                         "additionalProperties": False,
                     },
@@ -1060,9 +1142,26 @@ SIM_PRESENTATION_ARTIFACT_UPLOAD_SCHEMA: Dict[str, Any] = {
                 "type": "integer",
                 "description": "Number of slides in the generated deck.",
             },
+            "backendName": {
+                "type": "string",
+                "description": "Presentation backend label, for example image-to-editable-ppt, editable-presentation, or codex-ppt.",
+            },
+            "backendType": {
+                "type": "string",
+                "enum": ["editable", "image_based"],
+                "description": "Whether the final uploaded deck is editable or image-based.",
+            },
+            "renderer": {
+                "type": "string",
+                "description": "Concrete renderer or reconstruction engine used to produce the final PPTX.",
+            },
+            "editable": {
+                "type": "boolean",
+                "description": "Whether the final uploaded PPTX is editable at the object level.",
+            },
             "selectedStyle": {
                 "type": "string",
-                "description": "Style selected by Hermes from the codex-ppt style library.",
+                "description": "Style selected by Hermes for the final deck.",
             },
             "styleBrief": {
                 "type": "string",
@@ -1087,7 +1186,7 @@ SIM_PRESENTATION_ARTIFACT_UPLOAD_SCHEMA: Dict[str, Any] = {
             "source": {
                 "type": "string",
                 "description": "Generation source label.",
-                "default": "codex-ppt-skill",
+                "default": "editable-presentation",
             },
             "traceId": {
                 "type": "string",
@@ -1103,6 +1202,119 @@ SIM_PRESENTATION_ARTIFACT_UPLOAD_SCHEMA: Dict[str, Any] = {
             },
         },
         "required": ["title", "pptxPath"],
+        "additionalProperties": False,
+    },
+}
+
+SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA: Dict[str, Any] = {
+    "name": "sim_presentation_editable_runtime",
+    "description": (
+        "Run the vendored image-to-editable-ppt runtime for editable PPT rebuild jobs. "
+        "Use this for local doctor/setup checks and for deterministic run stages such as "
+        "prepare, next, status, dispatch, record, reset, hints, and finalize. This tool "
+        "bridges Hermes to the local editppt runtime; it does not upload artifacts back "
+        "to SIM by itself."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "operation": {
+                "type": "string",
+                "enum": [
+                    "doctor",
+                    "setup",
+                    "prepare",
+                    "next",
+                    "status",
+                    "dispatch",
+                    "record",
+                    "reset",
+                    "hints",
+                    "finalize",
+                ],
+                "description": "Editable PPT runtime operation to execute.",
+            },
+            "inputs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Local input file paths for prepare. Supports image, PDF, PPT, or PPTX files.",
+            },
+            "jobDir": {
+                "type": "string",
+                "description": "Optional explicit run directory for prepare. Defaults to Hermes cache when omitted.",
+            },
+            "outRoot": {
+                "type": "string",
+                "description": "Optional parent directory for auto-generated run folders.",
+            },
+            "runDir": {
+                "type": "string",
+                "description": "Prepared editable-PPT run directory or deck_manifest.json path.",
+            },
+            "pageId": {
+                "type": "string",
+                "description": "Page id such as page_001, or page number such as 1, for dispatch/record/reset.",
+            },
+            "agentId": {
+                "type": "string",
+                "description": "Worker/runtime agent id for dispatch/record/reset when required by the runtime.",
+            },
+            "promptFile": {
+                "type": "string",
+                "description": "Prompt file path for dispatch. Must resolve inside the page directory.",
+            },
+            "pageResult": {
+                "type": "string",
+                "description": "Optional page_result.json path for record.",
+            },
+            "maxConcurrentPages": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "description": "Maximum concurrent page slots for prepare.",
+            },
+            "dpi": {
+                "type": "integer",
+                "minimum": 36,
+                "maximum": 600,
+                "description": "Optional rasterization DPI for PDF/PPT inputs during prepare.",
+            },
+            "timeoutSeconds": {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 14400,
+                "description": "Optional command timeout override.",
+            },
+            "checkApi": {
+                "type": "boolean",
+                "description": "For doctor/setup: require API fallback readiness checks.",
+            },
+            "noTextHints": {
+                "type": "boolean",
+                "description": "For prepare: skip automatic per-page text-hints generation.",
+            },
+            "noOverlay": {
+                "type": "boolean",
+                "description": "For hints: skip labeled overlay image generation.",
+            },
+            "local": {
+                "type": "boolean",
+                "description": "For dispatch: claim a single-page run for main-agent local reconstruction.",
+            },
+            "agentNickname": {
+                "type": "string",
+                "description": "Optional human-readable worker label for dispatch.",
+            },
+            "confirmLost": {
+                "type": "boolean",
+                "description": "For reset: confirm the recorded worker is lost/inactive before resetting a dispatched page.",
+            },
+            "traceId": {
+                "type": "string",
+                "description": "Optional trace id for returned runtime metadata.",
+            },
+        },
+        "required": ["operation"],
         "additionalProperties": False,
     },
 }
@@ -1939,6 +2151,32 @@ def _resolve_codex_ppt_skill_root() -> Path:
     )
 
 
+def _resolve_editable_ppt_skill_root() -> Path:
+    configured = os.getenv("SIM_PPT_EDITABLE_SKILL_ROOT")
+    candidates = []
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    candidates.extend(
+        [
+            _repo_root() / "plugins" / "sim" / "vendor" / "image-to-editable-ppt",
+            _repo_root().parent / "image-to-editable-ppt-skill" / "skills" / "image-to-editable-ppt",
+            _repo_root().parent / "image-to-editable-ppt",
+        ]
+    )
+
+    for candidate in candidates:
+        root = candidate.resolve()
+        if (root / "SKILL.md").is_file() and (root / "cli" / "editppt" / "cli.py").is_file():
+            return root
+
+    searched = [str(path) for path in candidates]
+    raise ValueError(
+        "image-to-editable-ppt skill root not found. Set SIM_PPT_EDITABLE_SKILL_ROOT to "
+        "the directory containing SKILL.md. Searched: "
+        + ", ".join(searched)
+    )
+
+
 def _codex_ppt_runtime_home() -> Path:
     return Path(os.getenv("CODEX_PPT_HOME", "~/.codex-ppt-skill")).expanduser()
 
@@ -2001,6 +2239,80 @@ def _resolve_codex_ppt_python(skill_root: Path) -> str:
             return str(runtime_python)
 
     return sys.executable
+
+
+def _resolve_editable_ppt_python() -> str:
+    configured = os.getenv("SIM_PPT_EDITABLE_PYTHON")
+    if configured:
+        return configured
+    return sys.executable
+
+
+def _sim_editable_presentation_cache_dir() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home()) / "cache" / "sim_editable_presentations"
+    except Exception:
+        return (
+            Path(os.getenv("HERMES_HOME") or (Path.home() / ".hermes"))
+            / "cache"
+            / "sim_editable_presentations"
+        )
+
+
+def _sanitize_path_component(value: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._")
+    return cleaned or fallback
+
+
+def _resolve_editable_prepare_job_dir(args: Dict[str, Any]) -> Path:
+    raw = str(args.get("jobDir") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+
+    out_root_raw = str(args.get("outRoot") or "").strip()
+    out_root = (
+        Path(out_root_raw).expanduser().resolve()
+        if out_root_raw
+        else _sim_editable_presentation_cache_dir()
+    )
+    out_root.mkdir(parents=True, exist_ok=True)
+    trace_id = _sanitize_path_component(str(args.get("traceId") or ""), "run")
+    return (out_root / f"{trace_id}-{uuid.uuid4().hex[:8]}").resolve()
+
+
+def _editable_cli_entrypoint(skill_root: Path) -> Path:
+    entrypoint = skill_root / "cli" / "editppt" / "cli.py"
+    if not entrypoint.is_file():
+        raise ValueError(f"Editable PPT CLI entrypoint not found: {entrypoint}")
+    return entrypoint
+
+
+def _run_editable_ppt_cli(
+    command: List[str],
+    *,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    skill_root = _resolve_editable_ppt_skill_root()
+    python_exe = _resolve_editable_ppt_python()
+    entrypoint = _editable_cli_entrypoint(skill_root)
+    return _run_subprocess(
+        [python_exe, str(entrypoint), *command],
+        cwd=skill_root / "cli",
+        env=os.environ.copy(),
+        timeout=timeout,
+    )
+
+
+def _maybe_parse_json_output(value: str) -> Any:
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
 
 
 def _build_codex_ppt_image_env() -> tuple[Dict[str, str], Dict[str, str]]:
@@ -2355,7 +2667,7 @@ def _build_presentation_artifact_body(args: Dict[str, Any]) -> Dict[str, Any]:
         "userId": _context_string(context, "userId", args),
         "workspaceId": _context_string(context, "workspaceId", args),
         "title": str(args.get("title") or pptx_path.stem),
-        "source": str(args.get("source") or "codex-ppt-skill"),
+        "source": str(args.get("source") or "editable-presentation"),
         "pptx": _read_artifact_file(pptx_path, MAX_PRESENTATION_PPTX_BYTES),
     }
 
@@ -2364,6 +2676,9 @@ def _build_presentation_artifact_body(args: Dict[str, Any]) -> Dict[str, Any]:
         "workflowId",
         "chatId",
         "targetNodeId",
+        "backendName",
+        "backendType",
+        "renderer",
         "selectedStyle",
         "styleBrief",
         "imageBackend",
@@ -2380,6 +2695,10 @@ def _build_presentation_artifact_body(args: Dict[str, Any]) -> Dict[str, Any]:
     slide_count = args.get("slideCount")
     if isinstance(slide_count, int):
         body["slideCount"] = slide_count
+
+    editable = args.get("editable")
+    if isinstance(editable, bool):
+        body["editable"] = editable
 
     cover_path = args.get("coverImagePath")
     if isinstance(cover_path, str) and cover_path.strip():
@@ -2768,6 +3087,147 @@ def handle_sim_presentation_artifact_upload(args: Dict[str, Any], **_kw: Any) ->
         "sim_presentation_artifact_upload",
         timeout=180,
     )
+
+
+def handle_sim_presentation_editable_runtime(args: Dict[str, Any], **_kw: Any) -> str:
+    operation = str(args.get("operation") or "").strip()
+    if not operation:
+        return _error(
+            "Editable PPT runtime operation is required",
+            errorCode="SIM_PRESENTATION_EDITABLE_OPERATION_REQUIRED",
+        )
+
+    timeout = int(args.get("timeoutSeconds") or DEFAULT_EDITABLE_PPT_COMMAND_TIMEOUT_SECONDS)
+
+    try:
+        command: List[str]
+        prepared_run_dir: Path | None = None
+        if operation == "doctor":
+            command = ["doctor", "--json"]
+            if args.get("checkApi") is True:
+                command.append("--check-api")
+        elif operation == "setup":
+            command = ["setup"]
+            if args.get("checkApi") is True:
+                command.append("--check-api")
+        elif operation == "prepare":
+            inputs = args.get("inputs")
+            if not isinstance(inputs, list) or not inputs:
+                raise ValueError("prepare requires a non-empty inputs array")
+            resolved_inputs = []
+            for item in inputs:
+                raw = str(item or "").strip()
+                if not raw:
+                    continue
+                resolved = Path(raw).expanduser().resolve()
+                if not resolved.exists():
+                    raise ValueError(f"prepare input does not exist: {resolved}")
+                resolved_inputs.append(str(resolved))
+            if not resolved_inputs:
+                raise ValueError("prepare requires at least one existing input path")
+            prepared_run_dir = _resolve_editable_prepare_job_dir(args)
+            command = ["prepare", "--job-dir", str(prepared_run_dir)]
+            if args.get("outRoot"):
+                command.extend(["--out-root", str(Path(str(args["outRoot"])).expanduser())])
+            if isinstance(args.get("dpi"), int):
+                command.extend(["--dpi", str(args["dpi"])])
+            if isinstance(args.get("maxConcurrentPages"), int):
+                command.extend(["--max-concurrent-pages", str(args["maxConcurrentPages"])])
+            if args.get("noTextHints") is True:
+                command.append("--no-text-hints")
+            command.extend(resolved_inputs)
+        elif operation in {"next", "status", "finalize", "hints"}:
+            run_dir = str(args.get("runDir") or "").strip()
+            if not run_dir:
+                raise ValueError(f"{operation} requires runDir")
+            command = ["run", operation, str(Path(run_dir).expanduser())]
+            if operation in {"next", "status"}:
+                command.append("--json")
+            if operation == "hints":
+                if isinstance(args.get("timeoutSeconds"), int):
+                    command.extend(["--timeout", str(args["timeoutSeconds"])])
+                if args.get("noOverlay") is True:
+                    command.append("--no-overlay")
+        elif operation == "dispatch":
+            run_dir = str(args.get("runDir") or "").strip()
+            page_id = str(args.get("pageId") or "").strip()
+            agent_id = str(args.get("agentId") or "").strip()
+            prompt_file = str(args.get("promptFile") or "").strip()
+            if not run_dir or not page_id or not agent_id or not prompt_file:
+                raise ValueError("dispatch requires runDir, pageId, agentId, and promptFile")
+            command = [
+                "run",
+                "dispatch",
+                str(Path(run_dir).expanduser()),
+                "--page",
+                page_id,
+                "--agent-id",
+                agent_id,
+                "--prompt-file",
+                str(Path(prompt_file).expanduser()),
+            ]
+            nickname = str(args.get("agentNickname") or "").strip()
+            if nickname:
+                command.extend(["--agent-nickname", nickname])
+            if args.get("local") is True:
+                command.append("--local")
+        elif operation == "record":
+            run_dir = str(args.get("runDir") or "").strip()
+            page_id = str(args.get("pageId") or "").strip()
+            agent_id = str(args.get("agentId") or "").strip()
+            if not run_dir or not page_id or not agent_id:
+                raise ValueError("record requires runDir, pageId, and agentId")
+            command = [
+                "run",
+                "record",
+                str(Path(run_dir).expanduser()),
+                "--page",
+                page_id,
+                "--agent-id",
+                agent_id,
+            ]
+            page_result = str(args.get("pageResult") or "").strip()
+            if page_result:
+                command.extend(["--page-result", str(Path(page_result).expanduser())])
+        elif operation == "reset":
+            run_dir = str(args.get("runDir") or "").strip()
+            page_id = str(args.get("pageId") or "").strip()
+            if not run_dir or not page_id:
+                raise ValueError("reset requires runDir and pageId")
+            command = ["run", "reset", str(Path(run_dir).expanduser()), "--page", page_id]
+            agent_id = str(args.get("agentId") or "").strip()
+            if agent_id:
+                command.extend(["--agent-id", agent_id])
+            if args.get("confirmLost") is True:
+                command.append("--confirm-lost")
+        else:
+            raise ValueError(f"Unsupported editable PPT runtime operation: {operation}")
+
+        result = _run_editable_ppt_cli(command, timeout=timeout)
+        parsed_output = _maybe_parse_json_output(result.stdout)
+        response: Dict[str, Any] = {
+            "success": result.returncode == 0,
+            "operation": operation,
+            "command": command,
+            "stdout": _clip_command_output(result.stdout),
+            "stderr": _clip_command_output(result.stderr, 4000),
+            "traceId": args.get("traceId") or None,
+        }
+        if parsed_output is not None:
+            response["data"] = parsed_output
+        if prepared_run_dir is not None:
+            response["runDir"] = str(prepared_run_dir)
+        elif isinstance(args.get("runDir"), str) and str(args.get("runDir")).strip():
+            response["runDir"] = str(Path(str(args["runDir"])).expanduser())
+        if result.returncode != 0:
+            response["errorCode"] = "SIM_PRESENTATION_EDITABLE_RUNTIME_FAILED"
+            return _json(response)
+        return _json(response)
+    except Exception as exc:
+        return _error(
+            f"Invalid editable PPT runtime request: {exc}",
+            errorCode="SIM_PRESENTATION_EDITABLE_RUNTIME_INVALID",
+        )
 
 
 def handle_sim_skill_proposal_run(args: Dict[str, Any], **_kw: Any) -> str:
