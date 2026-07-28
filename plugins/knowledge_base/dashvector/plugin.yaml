@@ -1,0 +1,7 @@
+name: dashvector-knowledge-base
+version: 0.1.0
+description: "Scoped enterprise knowledge base backed by Alibaba Cloud DashVector."
+author: Hermes contributors
+kind: standalone
+provides_tools:
+  - kb_search

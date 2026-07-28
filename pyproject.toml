@@ -192,6 +192,16 @@ acp = ["agent-client-protocol==0.9.0"]
 mistral = ["mistralai==2.4.8"]
 bedrock = ["boto3==1.42.89"]
 azure-identity = ["azure-identity==1.25.3"]
+# Enterprise knowledge-base plugin. These are intentionally opt-in: no
+# default Hermes session should carry vector/office parser dependencies.
+knowledge-base = [
+  "dashvector==1.0.23",
+  "dashscope==1.26.4",
+  "pypdf==6.14.2",
+  "python-docx==1.2.0",
+  "python-pptx==1.0.2",
+  "openpyxl==3.1.5",
+]
 termux = [
   # Baseline Android / Termux path for reliable fresh installs.
   "python-telegram-bot[webhooks]==22.6",
