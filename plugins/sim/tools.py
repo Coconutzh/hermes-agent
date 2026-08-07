@@ -1807,6 +1807,34 @@ def _post_sim_internal(
         return _error("SIM internal API timed out")
 
 
+def _get_sim_runtime_config(
+    consumer: str, capability: str, family: str, timeout: int = 15
+) -> Optional[Dict[str, Any]]:
+    if not check_sim_requirements():
+        return None
+
+    query = urllib.parse.urlencode(
+        {"consumer": consumer, "capability": capability, "family": family}
+    )
+    request = urllib.request.Request(
+        f"{_base_url()}/api/internal/hermes/runtime-config?{query}",
+        headers={"X-Sim-Service-Token": _service_token()},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+        return None
+
+    config = payload.get("config") if isinstance(payload, dict) else None
+    if not isinstance(config, dict):
+        return None
+    if not isinstance(config.get("apiKey"), str) or not config["apiKey"]:
+        return None
+    return config
+
+
 def _headers_to_dict(headers: Any) -> Dict[str, str]:
     if not headers:
         return {}
@@ -2316,6 +2344,27 @@ def _maybe_parse_json_output(value: str) -> Any:
 
 
 def _build_codex_ppt_image_env() -> tuple[Dict[str, str], Dict[str, str]]:
+    managed_config = _get_sim_runtime_config("hermes-ppt", "image", "ppt")
+    if managed_config:
+        model = managed_config.get("defaultModelId") or DEFAULT_PPT_IMAGE_MODEL
+        base_url = managed_config.get("baseUrl") or DEFAULT_PPT_IMAGE_BASE_URL
+        child_env = os.environ.copy()
+        child_env.update(
+            {
+                "OPENAI_API_KEY": managed_config["apiKey"],
+                "OPENAI_BASE_URL": base_url,
+                "CODEX_PPT_IMAGE_MODEL": model,
+            }
+        )
+        return child_env, {
+            "backend": PPT_BACKEND_LABEL,
+            "provider": str(managed_config.get("providerId") or PPT_PROVIDER_LABEL),
+            "baseUrl": base_url,
+            "model": model,
+            "apiKeySource": "sim-managed",
+            "configVersion": managed_config.get("configVersion"),
+        }
+
     key_source, api_key = _first_env_value(
         "SIM_PPT_EVOLINK_API_KEY",
         "EVOLINK_API_KEY",
