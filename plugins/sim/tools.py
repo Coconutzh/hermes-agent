@@ -1319,6 +1319,21 @@ SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA: Dict[str, Any] = {
     },
 }
 
+SIM_PRESENTATION_EDITABLE_SOURCE_PREPARE_SCHEMA: Dict[str, Any] = {
+    "name": "sim_presentation_editable_source_prepare",
+    "description": "Download a SIM PPTX artifact URL into Hermes' editable-PPT work cache and return a local inputPath for sim_presentation_editable_runtime prepare.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "sourceUrl": {"type": "string", "description": "HTTPS URL of the original SIM PPTX artifact."},
+            "fileName": {"type": "string", "description": "Optional PPTX file name for the local work file."},
+            "traceId": {"type": "string", "description": "Optional trace id for cache isolation."},
+        },
+        "required": ["sourceUrl"],
+        "additionalProperties": False,
+    },
+}
+
 SIM_PRESENTATION_SLIDE_IMAGES_GENERATE_SCHEMA: Dict[str, Any] = {
     "name": "sim_presentation_generate_slide_images",
     "description": (
@@ -3136,6 +3151,58 @@ def handle_sim_presentation_artifact_upload(args: Dict[str, Any], **_kw: Any) ->
         "sim_presentation_artifact_upload",
         timeout=180,
     )
+
+
+def handle_sim_presentation_editable_source_prepare(args: Dict[str, Any], **_kw: Any) -> str:
+    """Downloads the original SIM artifact into the isolated editable-PPT cache."""
+    source_url = str(args.get("sourceUrl") or "").strip()
+    parsed = urllib.parse.urlparse(source_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return _error(
+            "sourceUrl must be an absolute HTTP(S) URL",
+            errorCode="SIM_PRESENTATION_EDITABLE_SOURCE_URL_INVALID",
+        )
+
+    trace_id = _sanitize_path_component(str(args.get("traceId") or ""), "source")
+    requested_name = _sanitize_path_component(str(args.get("fileName") or ""), "original.pptx")
+    if not requested_name.lower().endswith((".ppt", ".pptx")):
+        requested_name = f"{requested_name}.pptx"
+    target_dir = _sim_editable_presentation_cache_dir() / trace_id / uuid.uuid4().hex[:8]
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / requested_name
+
+    try:
+        headers = {"User-Agent": "Hermes-SIM-EditablePPT/1.0"}
+        service_token = str(os.getenv("SIM_SERVICE_TOKEN") or "").strip()
+        if service_token:
+            headers["Authorization"] = f"Bearer {service_token}"
+        request = urllib.request.Request(source_url, headers=headers)
+        with urllib.request.urlopen(request, timeout=120) as response:
+            content_type = str(response.headers.get("Content-Type") or "")
+            content_length = response.headers.get("Content-Length")
+            if content_length and int(content_length) > 200 * 1024 * 1024:
+                raise ValueError("Source PPTX exceeds the 200 MB editable conversion limit")
+            data = response.read(200 * 1024 * 1024 + 1)
+        if len(data) > 200 * 1024 * 1024:
+            raise ValueError("Source PPTX exceeds the 200 MB editable conversion limit")
+        if not data.startswith(b"PK"):
+            raise ValueError("Source download is not a valid PPTX package")
+        target_path.write_bytes(data)
+        return _ok(
+            "Editable PPT source prepared",
+            inputPath=str(target_path),
+            sizeBytes=len(data),
+            contentType=content_type,
+        )
+    except (OSError, urllib.error.URLError, urllib.error.HTTPError, ValueError) as exc:
+        try:
+            target_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return _error(
+            f"Failed to prepare editable PPT source: {exc}",
+            errorCode="SIM_PRESENTATION_EDITABLE_SOURCE_PREPARE_FAILED",
+        )
 
 
 def handle_sim_presentation_editable_runtime(args: Dict[str, Any], **_kw: Any) -> str:
