@@ -224,8 +224,8 @@ def cmd_next(args: argparse.Namespace) -> int:
                 "dispatchable_pages": dispatchable,
                 "suggested_pages": selected,
                 "prompt_file": str(prompt_out),
-                "next_command": f"{cli_prog()} run dispatch {run_dir} --page {selected[0]} --agent-id main --prompt-file {prompt_out} --local",
-                "agent_focus": "Build the page prompt, claim local execution with dispatch --local, rebuild the page yourself using that prompt, then record the result.",
+                "next_command": f"host runtime page_prompt --run {run_dir} --page {selected[0]} --local",
+                "agent_focus": "Ask the host runtime to claim this page and run its page-scoped worker. Do not dispatch or record it manually.",
             }
             return print_json(payload) if args.json else _print_next_text(payload)
         payload = {
@@ -235,8 +235,8 @@ def cmd_next(args: argparse.Namespace) -> int:
             "dispatchable_pages": dispatchable,
             "suggested_pages": selected,
             "prompt_file": str(prompt_out),
-            "next_command": f"{cli_prog()} run dispatch {run_dir} --page {selected[0]} --agent-id <worker-id> --prompt-file {prompt_out}",
-            "agent_focus": "Build the page prompt, spawn the worker, then record dispatch.",
+            "next_command": f"host runtime start_pages --run {run_dir}",
+            "agent_focus": "Ask the host runtime to atomically claim the suggested pages and start bounded page-scoped workers.",
         }
         return print_json(payload) if args.json else _print_next_text(payload)
 
@@ -251,7 +251,7 @@ def cmd_next(args: argparse.Namespace) -> int:
             "stage": "wait",
             "active_or_unfinished_pages": unfinished,
             "next_command": f"{cli_prog()} run status {run_dir}",
-            "agent_focus": "Wait for dispatched workers, then record completed page results. Do not reset slow active workers; use `run reset` only after failure, terminal state, cancellation, or lost-worker verification.",
+            "agent_focus": "Observe persisted worker leases. Reconcile only stale heartbeats or explicitly confirmed legacy leases.",
         }
         return print_json(payload) if args.json else _print_next_text(payload)
 
@@ -308,6 +308,10 @@ def cmd_reset(args: argparse.Namespace) -> int:
     if args.confirm_lost:
         argv.append("--confirm-lost")
     return run_script("reset_page_job.py", argv)
+
+
+def cmd_execution(args: argparse.Namespace) -> int:
+    return run_script("page_execution_state.py", args.execution_args)
 
 
 def cmd_page_build(args: argparse.Namespace) -> int:
@@ -593,6 +597,14 @@ Use this only when forcing OpenAI-compatible API metadata or a custom image back
     reset.add_argument("--agent-id", metavar="ID", help="Required for dispatched pages; must match the recorded worker/thread id.")
     reset.add_argument("--confirm-lost", action="store_true", help="Required for dispatched pages. Confirms the original worker is no longer active or must be abandoned.")
     reset.set_defaults(func=cmd_reset)
+
+    execution = run_sub.add_parser(
+        "execution",
+        help=argparse.SUPPRESS,
+        add_help=False,
+    )
+    execution.add_argument("execution_args", nargs=argparse.REMAINDER)
+    execution.set_defaults(func=cmd_execution)
 
     run_hints = run_sub.add_parser(
         "hints",

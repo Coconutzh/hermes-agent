@@ -136,6 +136,40 @@ def test_config_enabled_hard_stop_blocks_repeated_exact_failure_before_execution
     assert "repeated_exact_failure_block" in messages[0]["content"]
 
 
+def test_default_guardrail_blocks_second_identical_non_retryable_tool_call():
+    agent = _make_agent("sim_presentation_editable_runtime")
+    args = {"operation": "dispatch"}
+    non_retryable = json.dumps({
+        "success": False,
+        "error": "dispatch requires runDir and pageId",
+        "retryable": False,
+    })
+    first_call = _mock_tool_call(
+        "sim_presentation_editable_runtime", json.dumps(args), "c-first"
+    )
+    second_call = _mock_tool_call(
+        "sim_presentation_editable_runtime", json.dumps(args), "c-second"
+    )
+    messages = []
+
+    with patch("run_agent.handle_function_call", return_value=non_retryable) as mock_hfc:
+        agent._execute_tool_calls_sequential(
+            SimpleNamespace(content="", tool_calls=[first_call]),
+            messages,
+            "task-1",
+        )
+        agent._execute_tool_calls_sequential(
+            SimpleNamespace(content="", tool_calls=[second_call]),
+            messages,
+            "task-1",
+        )
+
+    mock_hfc.assert_called_once()
+    assert json.loads(messages[0]["content"])["retryable"] is False
+    assert "non_retryable_failure_block" in messages[1]["content"]
+    assert agent._tool_guardrail_halt_decision is not None
+
+
 def test_sequential_after_call_appends_guidance_to_tool_result_without_extra_messages():
     agent = _make_agent("web_search")
     args = {"query": "same"}

@@ -21,6 +21,7 @@ import sys
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib import error, request
+import uuid
 
 DEFAULT_MODEL = "gpt-image-2"
 DEFAULT_SIZE = "auto"
@@ -31,6 +32,10 @@ DEFAULT_OUTPUT_PATH = "output/imagegen/output.png"
 DEFAULT_TIMEOUT = 600
 DEFAULT_CODEX_MAX_RETRIES = 4
 DEFAULT_CODEX_RETRY_BASE_DELAY_SECONDS = 0.2
+DEFAULT_EVOLINK_FILE_BASE_URL = "https://files-api.evolink.ai/api/v1"
+DEFAULT_EVOLINK_POLL_INTERVAL_SECONDS = 1.0
+DEFAULT_EVOLINK_MAX_POLL_ATTEMPTS = 301
+EVOLINK_USER_AGENT = "Hermes-SIM-EditablePPT/1.0"
 GPT_IMAGE_MODEL_PREFIX = "gpt-image-"
 
 ALLOWED_LEGACY_SIZES = {"1024x1024", "1536x1024", "1024x1536", "auto"}
@@ -46,7 +51,13 @@ MAX_IMAGE_BYTES = 50 * 1024 * 1024
 DEFAULT_CONFIG_HOME = "~/.editppt"
 DEFAULT_CODEX_AUTH_FILE = "~/.codex/auth.json"
 DEFAULT_CODEX_IMAGES_BASE_URL = "https://chatgpt.com/backend-api/codex"
-ENV_FIELDS = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "IMAGE_TO_EDITABLE_PPT_IMAGE_MODEL")
+ENV_FIELDS = (
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "IMAGE_TO_EDITABLE_PPT_IMAGE_MODEL",
+    "IMAGE_TO_EDITABLE_PPT_IMAGE_PROVIDER",
+    "EVOLINK_FILE_UPLOAD_BASE_URL",
+)
 MAX_CODEX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_CODEX_BASE64_CHARS = 64 * 1024 * 1024
 CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth"
@@ -179,6 +190,14 @@ def _api_target_label() -> str:
     if base_url:
         return f"OpenAI-compatible proxy (OPENAI_BASE_URL={base_url})"
     return "official OpenAI API (OPENAI_BASE_URL unset)"
+
+
+def _image_provider() -> str:
+    return os.getenv("IMAGE_TO_EDITABLE_PPT_IMAGE_PROVIDER", "").strip().lower()
+
+
+def _is_evolink_provider() -> bool:
+    return _image_provider() == "evolink"
 
 
 def _codex_auth_file() -> Path:
@@ -392,6 +411,322 @@ def _extract_codex_image_payloads(response: Dict[str, Any]) -> List[str]:
     if not payloads:
         raise RuntimeError("No image payload found in Codex image response.")
     return payloads
+
+
+def _provider_error_message(payload: Dict[str, Any], fallback: str) -> str:
+    error_obj = payload.get("error")
+    if isinstance(error_obj, dict):
+        message = error_obj.get("message") or error_obj.get("code")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+    for key in ("message", "msg"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return fallback
+
+
+def _request_json(
+    url: str,
+    *,
+    method: str,
+    api_key: str,
+    timeout: int,
+    body: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+    }
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_CODEX_RESPONSE_BYTES).decode("utf-8", errors="replace")
+    except error.HTTPError as exc:
+        detail = exc.read(4096).decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(detail)
+        except json.JSONDecodeError:
+            payload = {}
+        message = _provider_error_message(
+            payload if isinstance(payload, dict) else {},
+            detail or f"HTTP {exc.code}",
+        )
+        raise RuntimeError(f"Evolink request failed (HTTP {exc.code}): {message}") from exc
+    except (error.URLError, TimeoutError, socket.timeout) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"Evolink request failed: {reason}") from exc
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Expected JSON Evolink response, got: {raw[:500]}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("Expected JSON object Evolink response.")
+    return payload
+
+
+def _evolink_api_key() -> str:
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Evolink image backend requires OPENAI_API_KEY.")
+    return api_key
+
+
+def _evolink_base_url() -> str:
+    return (os.getenv("OPENAI_BASE_URL") or "https://api.evolink.ai/v1").rstrip("/")
+
+
+def _evolink_file_base_url() -> str:
+    return (
+        os.getenv("EVOLINK_FILE_UPLOAD_BASE_URL") or DEFAULT_EVOLINK_FILE_BASE_URL
+    ).rstrip("/")
+
+
+def _upload_evolink_image(path: Path, api_key: str, timeout: int) -> str:
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", path.stem).strip("-") or "reference"
+    suffix = path.suffix if path.suffix else ".png"
+    payload = _request_json(
+        f"{_evolink_file_base_url()}/files/upload/base64",
+        method="POST",
+        api_key=api_key,
+        timeout=timeout,
+        body={
+            "base64_data": _image_to_data_url(path),
+            "file_name": f"{safe_stem[:80]}-{uuid.uuid4().hex[:8]}{suffix}",
+            "upload_path": "sim-editable-ppt",
+        },
+    )
+    data = payload.get("data")
+    file_url = data.get("file_url") if isinstance(data, dict) else None
+    if not isinstance(file_url, str) or not file_url.strip():
+        raise RuntimeError("Evolink image upload returned no file URL.")
+    return file_url.strip()
+
+
+def _extract_task_id(payload: Dict[str, Any]) -> Optional[str]:
+    for source in (payload, payload.get("data")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("task_id", "taskId", "id"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _task_status(payload: Dict[str, Any]) -> Optional[str]:
+    for source in (payload, payload.get("data")):
+        if not isinstance(source, dict):
+            continue
+        value = source.get("status")
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    return None
+
+
+def _collect_image_urls(value: Any) -> List[str]:
+    urls: List[str] = []
+    if isinstance(value, str):
+        if value.startswith(("http://", "https://", "data:image/")):
+            urls.append(value)
+    elif isinstance(value, list):
+        for item in value:
+            urls.extend(_collect_image_urls(item))
+    elif isinstance(value, dict):
+        for key in (
+            "url",
+            "image_url",
+            "imageUrl",
+            "origin_image_url",
+            "images",
+            "image_urls",
+            "imageUrls",
+            "output",
+            "result",
+            "results",
+            "data",
+        ):
+            urls.extend(_collect_image_urls(value.get(key)))
+    return urls
+
+
+def _extract_generated_image_url(payload: Dict[str, Any]) -> Optional[str]:
+    data = payload.get("data")
+    nested_data = data if isinstance(data, dict) else {}
+    result_fields = (
+        payload.get("output"),
+        payload.get("result"),
+        payload.get("results"),
+        payload.get("images"),
+        nested_data.get("output"),
+        nested_data.get("result"),
+        nested_data.get("results"),
+        nested_data.get("images"),
+    )
+    for field in result_fields:
+        urls = _collect_image_urls(field)
+        if urls:
+            return urls[0]
+    urls = _collect_image_urls(payload)
+    return urls[0] if urls else None
+
+
+def _extract_image_base64(payload: Dict[str, Any]) -> Optional[str]:
+    candidates: List[Any] = []
+    for key in ("data", "images", "output", "results"):
+        value = payload.get(key)
+        candidates.extend(value if isinstance(value, list) else [value])
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        for key in ("b64_json", "image_base64", "base64"):
+            value = item.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+def _evolink_size_fields(size: str) -> Dict[str, str]:
+    if size == "auto":
+        return {"size": "auto"}
+    parsed = _parse_size(size)
+    if parsed is None:
+        return {"size": size}
+    width, height = parsed
+    ratios = {
+        "1:1": 1.0,
+        "4:3": 4 / 3,
+        "3:4": 3 / 4,
+        "16:9": 16 / 9,
+        "9:16": 9 / 16,
+        "3:2": 3 / 2,
+        "2:3": 2 / 3,
+        "21:9": 21 / 9,
+    }
+    aspect_ratio = min(ratios, key=lambda key: abs(ratios[key] - width / height))
+    max_edge = max(width, height)
+    resolution = "1K" if max_edge <= 1536 else "2K" if max_edge <= 2560 else "4K"
+    return {"size": aspect_ratio, "resolution": resolution}
+
+
+def _write_image_bytes(content: bytes, output: Path, force: bool) -> None:
+    if output.exists() and not force:
+        _die(f"Output already exists: {output} (use --force to overwrite)")
+    if len(content) > MAX_IMAGE_BYTES:
+        raise RuntimeError("Evolink image result exceeded size limit.")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(content)
+    print(f"Wrote {output}")
+
+
+def _download_evolink_image(url: str, output: Path, force: bool, timeout: int) -> None:
+    if url.startswith("data:image/"):
+        marker = ";base64,"
+        if marker not in url:
+            raise RuntimeError("Unsupported Evolink image data URL.")
+        _write_image_bytes(base64.b64decode(url.split(marker, 1)[1]), output, force)
+        return
+    req = request.Request(
+        url,
+        headers={"Accept": "image/*", "User-Agent": EVOLINK_USER_AGENT},
+    )
+    try:
+        with request.urlopen(req, timeout=timeout) as resp:
+            content = resp.read(MAX_IMAGE_BYTES + 1)
+    except (error.HTTPError, error.URLError, TimeoutError, socket.timeout) as exc:
+        raise RuntimeError(f"Failed to download Evolink image result: {exc}") from exc
+    _write_image_bytes(content, output, force)
+
+
+def _run_evolink_image(
+    *,
+    prompt: str,
+    image_paths: List[Path],
+    mask_path: Optional[Path],
+    args: argparse.Namespace,
+    output_paths: List[Path],
+) -> bool:
+    if not _is_evolink_provider():
+        return False
+    if args.dry_run:
+        _print_request({
+            "backend": "evolink",
+            "endpoint": "/v1/images/generations",
+            "outputs": [str(path) for path in output_paths],
+            "model": args.model,
+            "prompt": prompt,
+            **_evolink_size_fields(args.size),
+            "quality": "medium" if args.quality == "auto" else args.quality,
+            "image_paths": [str(path) for path in image_paths],
+            "mask_path": str(mask_path) if mask_path else None,
+        })
+        return True
+
+    api_key = _evolink_api_key()
+    timeout = int(getattr(args, "timeout", DEFAULT_TIMEOUT))
+    image_urls = [
+        _upload_evolink_image(path, api_key, timeout) for path in image_paths
+    ]
+    mask_url = (
+        _upload_evolink_image(mask_path, api_key, timeout) if mask_path else None
+    )
+    body: Dict[str, Any] = {
+        "model": args.model,
+        "prompt": prompt,
+        **_evolink_size_fields(args.size),
+        "quality": "medium" if args.quality == "auto" else args.quality,
+    }
+    if image_urls:
+        body["image_urls"] = image_urls
+    if mask_url:
+        body["mask_url"] = mask_url
+    payload = _request_json(
+        f"{_evolink_base_url()}/images/generations",
+        method="POST",
+        api_key=api_key,
+        timeout=timeout,
+        body=body,
+    )
+    image_b64 = _extract_image_base64(payload)
+    if image_b64:
+        _decode_and_write([image_b64], output_paths, args.force)
+        return True
+    generated_image_url = _extract_generated_image_url(payload)
+    task_id = _extract_task_id(payload)
+    if not generated_image_url and task_id:
+        for attempt in range(DEFAULT_EVOLINK_MAX_POLL_ATTEMPTS):
+            if attempt > 0:
+                time.sleep(DEFAULT_EVOLINK_POLL_INTERVAL_SECONDS)
+            payload = _request_json(
+                f"{_evolink_base_url()}/tasks/{task_id}",
+                method="GET",
+                api_key=api_key,
+                timeout=timeout,
+            )
+            status = _task_status(payload)
+            generated_image_url = _extract_generated_image_url(payload)
+            if generated_image_url and status in (
+                None,
+                "succeeded",
+                "success",
+                "completed",
+                "done",
+            ):
+                break
+            if status in ("failed", "failure", "error", "cancelled"):
+                raise RuntimeError(
+                    _provider_error_message(payload, f"Evolink image task {task_id} failed.")
+                )
+        else:
+            raise RuntimeError(f"Evolink image task {task_id} timed out.")
+    if not generated_image_url:
+        raise RuntimeError("Evolink image request returned no image result or task id.")
+    _download_evolink_image(generated_image_url, output_paths[0], args.force, timeout)
+    return True
 
 
 def _runtime_python_path() -> str:
@@ -644,6 +979,15 @@ def _generate(args: argparse.Namespace) -> None:
     }
     output_paths = _build_output_paths(args.out)
 
+    if _run_evolink_image(
+        prompt=prompt,
+        image_paths=[],
+        mask_path=None,
+        args=args,
+        output_paths=output_paths,
+    ):
+        return
+
     if args.dry_run:
         if _run_codex_image(
             prompt=prompt,
@@ -701,6 +1045,15 @@ def _edit(args: argparse.Namespace) -> None:
         "quality": args.quality,
     }
     output_paths = _build_output_paths(args.out)
+
+    if _run_evolink_image(
+        prompt=prompt,
+        image_paths=image_paths,
+        mask_path=mask_path,
+        args=args,
+        output_paths=output_paths,
+    ):
+        return
 
     if args.dry_run:
         if _run_codex_image(

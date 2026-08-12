@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from deck_run_state import load_deck, load_jobs, now_iso, run_dir_from_target, save_deck, save_jobs, set_run_status, write_json
+from deck_run_state import load_deck, load_jobs, now_iso, page_jobs_lock, run_dir_from_target, save_deck, save_jobs, set_run_status, write_json
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -43,8 +43,9 @@ def main():
 
     run_dir = run_dir_from_target(args.run)
     deck = load_deck(run_dir)
-    jobs = load_jobs(run_dir)
-    assert_pages_ready(run_dir, jobs)
+    with page_jobs_lock(run_dir):
+        jobs = load_jobs(run_dir)
+        assert_pages_ready(run_dir, jobs)
 
     out = final_output_path(run_dir, deck)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -55,13 +56,26 @@ def main():
     run([sys.executable, SCRIPT_DIR / "validate_pptx.py", out, "--deck-manifest", run_dir / "deck_manifest.json", "--report", validation])
     set_run_status(run_dir, "deck_validated", "final pptx validation passed")
 
-    for page in jobs.get("pages", []):
-        page["status"] = "accepted"
-        page["accepted"] = True
-        page["accepted_at"] = now_iso()
-    jobs["run_status"] = "complete"
-    jobs["updated_at"] = now_iso()
-    save_jobs(run_dir, jobs)
+    with page_jobs_lock(run_dir):
+        jobs = load_jobs(run_dir)
+        assert_pages_ready(run_dir, jobs)
+        for page in jobs.get("pages", []):
+            accepted_at = now_iso()
+            attempts = page.get("attempt_history")
+            if isinstance(attempts, list) and attempts:
+                context = attempts[-1]
+                if isinstance(context, dict) and context.get("state") == "completed":
+                    context.setdefault("transitions", []).append(
+                        {"from": "completed", "to": "accepted", "at": accepted_at}
+                    )
+                    context["state"] = "accepted"
+                    context["updatedAt"] = accepted_at
+            page["status"] = "accepted"
+            page["accepted"] = True
+            page["accepted_at"] = accepted_at
+        jobs["run_status"] = "complete"
+        jobs["updated_at"] = now_iso()
+        save_jobs(run_dir, jobs)
     deck["completed_at"] = now_iso()
     save_deck(run_dir, deck)
     summary = {

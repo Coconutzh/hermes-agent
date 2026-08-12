@@ -19,6 +19,7 @@ never the child's intermediate tool calls or reasoning.
 import enum
 import json
 import logging
+from types import MappingProxyType
 
 logger = logging.getLogger(__name__)
 import os
@@ -28,9 +29,9 @@ from concurrent.futures import (
     ThreadPoolExecutor,
     TimeoutError as FuturesTimeoutError,
 )
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from toolsets import TOOLSETS
+from toolsets import TOOLSETS, is_internal_toolset
 
 # Sentinel value used by the runtime provider system for providers that are
 # not natively known (named custom providers, third-party aggregators, etc.).
@@ -51,6 +52,22 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
         "execute_code",  # children should reason step-by-step, not write scripts
     ]
 )
+_INTERNAL_CHILD_BUILD_LOCK = threading.RLock()
+
+
+def _freeze_runtime_context(value: Any) -> Any:
+    """Recursively freeze trusted context before attaching it to a child."""
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {str(key): _freeze_runtime_context(item) for key, item in value.items()}
+        )
+    if isinstance(value, list):
+        return tuple(_freeze_runtime_context(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_runtime_context(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_runtime_context(item) for item in value)
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -928,6 +945,9 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    internal_toolsets: Optional[List[str]] = None,
+    runtime_context: Optional[Mapping[str, Any]] = None,
+    child_created_callback: Optional[Callable[[Any], None]] = None,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -988,7 +1008,7 @@ def _build_child_agent(
         # toolset names (e.g. web, terminal) are recognised during intersection.
         expanded_parent = _expand_parent_toolsets(parent_toolsets)
         child_toolsets = [t for t in toolsets if t in expanded_parent]
-        if _get_inherit_mcp_toolsets():
+        if _get_inherit_mcp_toolsets() and not internal_toolsets:
             child_toolsets = _preserve_parent_mcp_toolsets(
                 child_toolsets, parent_toolsets
             )
@@ -1006,6 +1026,14 @@ def _build_child_agent(
     # test_intersection_preserves_delegation_bound test for the design rationale.
     if effective_role == "orchestrator" and "delegation" not in child_toolsets:
         child_toolsets.append("delegation")
+
+    for toolset_name in internal_toolsets or []:
+        if not is_internal_toolset(toolset_name):
+            raise ValueError(
+                f"Internal child capability grant rejected for public toolset: {toolset_name}"
+            )
+        if toolset_name not in child_toolsets:
+            child_toolsets.append(toolset_name)
 
     workspace_hint = _resolve_workspace_hint(parent_agent)
     child_prompt = _build_child_system_prompt(
@@ -1192,6 +1220,7 @@ def _build_child_agent(
     child._parent_subagent_id = parent_subagent_id
     child._subagent_goal = goal
     child._parent_turn_id = getattr(parent_agent, "_current_turn_id", "") or ""
+    child._trusted_runtime_context = _freeze_runtime_context(runtime_context or {})
     # Stable sidebar marker: delegate subagent sessions must stay out of
     # session pickers even when a parent delete orphans them (parent_session_id
     # → NULL). Mirrors /branch's ``_branched_from`` pattern — see
@@ -1207,6 +1236,18 @@ def _build_child_agent(
     )
     if child_pool is not None:
         child._credential_pool = child_pool
+
+    if child_created_callback is not None:
+        try:
+            child_created_callback(child)
+        except Exception:
+            close_child = getattr(child, "close", None)
+            if callable(close_child):
+                try:
+                    close_child()
+                except Exception:
+                    pass
+            raise
 
     # Register child for interrupt propagation
     if hasattr(parent_agent, "_active_children"):
@@ -1985,6 +2026,89 @@ def _recover_tasks_from_json_string(
     return parsed, None
 
 
+def build_trusted_internal_child(
+    *,
+    goal: str,
+    toolsets: List[str],
+    parent_agent: Any,
+    runtime_context: Mapping[str, Any],
+    child_created_callback: Optional[Callable[[Any], None]] = None,
+) -> Any:
+    """Build a runtime-owned leaf child without exposing its grants to the model."""
+    if parent_agent is None:
+        raise ValueError("Trusted child construction requires a parent agent")
+    if not goal.strip():
+        raise ValueError("Trusted child construction requires a goal")
+    if not toolsets or any(not is_internal_toolset(name) for name in toolsets):
+        raise ValueError("Trusted child construction accepts only internal toolsets")
+    if is_spawn_paused():
+        raise RuntimeError("Delegation spawning is paused")
+    depth = getattr(parent_agent, "_delegate_depth", 0)
+    max_spawn = _get_max_spawn_depth()
+    if depth >= max_spawn:
+        raise RuntimeError(
+            f"Delegation depth limit reached (depth={depth}, max_spawn_depth={max_spawn})"
+        )
+
+    cfg = _load_config()
+    creds = _resolve_delegation_credentials(cfg, parent_agent)
+    max_iterations = cfg.get("max_iterations", DEFAULT_MAX_ITERATIONS)
+    import model_tools as _model_tools
+
+    with _INTERNAL_CHILD_BUILD_LOCK:
+        parent_tool_names = list(_model_tools._last_resolved_tool_names)
+        try:
+            child = _build_child_agent(
+                task_index=0,
+                goal=goal,
+                context=None,
+                toolsets=toolsets,
+                model=creds["model"],
+                max_iterations=max_iterations,
+                task_count=1,
+                parent_agent=parent_agent,
+                override_provider=creds["provider"],
+                override_base_url=creds["base_url"],
+                override_api_key=creds["api_key"],
+                override_api_mode=creds["api_mode"],
+                override_acp_command=creds.get("command"),
+                override_acp_args=creds.get("args"),
+                role="leaf",
+                internal_toolsets=toolsets,
+                runtime_context=runtime_context,
+                child_created_callback=child_created_callback,
+            )
+            child._delegate_saved_tool_names = parent_tool_names
+            return child
+        finally:
+            _model_tools._last_resolved_tool_names = parent_tool_names
+
+
+def run_trusted_internal_child(
+    *, goal: str, child: Any, parent_agent: Any
+) -> Dict[str, Any]:
+    """Run an already-created trusted child and return its terminal result."""
+    return _run_single_child(0, goal, child, parent_agent)
+
+
+def discard_trusted_internal_child(*, child: Any, parent_agent: Any) -> None:
+    """Remove and close a trusted child that could not enter the run loop."""
+    if hasattr(parent_agent, "_active_children"):
+        try:
+            lock = getattr(parent_agent, "_active_children_lock", None)
+            if lock:
+                with lock:
+                    parent_agent._active_children.remove(child)
+            else:
+                parent_agent._active_children.remove(child)
+        except ValueError:
+            pass
+    try:
+        child.close()
+    except Exception:
+        logger.debug("Failed to close discarded trusted child")
+
+
 def delegate_task(
     goal: Optional[str] = None,
     context: Optional[str] = None,
@@ -1995,6 +2119,9 @@ def delegate_task(
     acp_args: Optional[List[str]] = None,
     role: Optional[str] = None,
     parent_agent=None,
+    internal_toolsets: Optional[List[str]] = None,
+    child_runtime_context: Optional[Mapping[str, Any]] = None,
+    child_created_callback: Optional[Callable[[Any], None]] = None,
 ) -> str:
     """
     Spawn one or more child agents to handle delegated tasks.
@@ -2151,6 +2278,9 @@ def delegate_task(
                     else (acp_args if acp_args is not None else creds.get("args"))
                 ),
                 role=effective_role,
+                internal_toolsets=internal_toolsets,
+                runtime_context=child_runtime_context,
+                child_created_callback=child_created_callback,
             )
             # Override with correct parent tool names (before child construction mutated global)
             child._delegate_saved_tool_names = _parent_tool_names

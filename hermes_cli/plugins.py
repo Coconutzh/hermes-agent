@@ -2027,6 +2027,10 @@ def get_plugin_toolsets() -> List[tuple]:
 
     result = []
     for ts_key in sorted(toolset_tools):
+        from toolsets import is_internal_toolset
+
+        if is_internal_toolset(ts_key):
+            continue
         plugin = toolset_plugin.get(ts_key)
         label = f"🔌 {ts_key.replace('_', ' ').title()}"
         if plugin and plugin.manifest.description:

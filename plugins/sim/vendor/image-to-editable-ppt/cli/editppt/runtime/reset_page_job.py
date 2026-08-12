@@ -7,6 +7,7 @@ from deck_run_state import (
     find_page,
     load_jobs,
     now_iso,
+    page_jobs_lock,
     run_dir_from_target,
     save_jobs,
     update_jobs_run_status,
@@ -28,36 +29,37 @@ def main():
     args = parser.parse_args()
 
     run_dir = run_dir_from_target(args.run)
-    jobs = load_jobs(run_dir)
-    page = find_page(jobs, args.page)
-    status = page.get("status")
-    if status not in {"dispatched", "recorded"}:
-        raise SystemExit(
-            f"{page['page_id']} cannot be reset from status {status}; "
-            "reset only applies to dispatched or recorded pages"
-        )
-    if status == "dispatched":
-        dispatch = page.get("dispatch") or {}
-        expected_agent_id = dispatch.get("agent_id")
-        if not args.confirm_lost:
+    with page_jobs_lock(run_dir):
+        jobs = load_jobs(run_dir)
+        page = find_page(jobs, args.page)
+        status = page.get("status")
+        if status not in {"dispatched", "recorded"}:
             raise SystemExit(
-                f"{page['page_id']} is still dispatched. Do not reset active workers because they are slow. "
-                "Use --confirm-lost with --agent-id only after explicit worker failure, terminal state, "
-                "user cancellation, or lost-worker verification."
+                f"{page['page_id']} cannot be reset from status {status}; "
+                "reset only applies to dispatched or recorded pages"
             )
-        if not args.agent_id:
-            raise SystemExit(f"{page['page_id']} dispatched reset requires --agent-id.")
-        if expected_agent_id and args.agent_id != expected_agent_id:
-            raise SystemExit(
-                f"Agent id mismatch for {page['page_id']}: "
-                f"dispatch={expected_agent_id} reset={args.agent_id}"
-            )
-    page["status"] = "pending"
-    page["dispatch"] = None
-    page["result"] = None
-    page["reset_at"] = now_iso()
-    update_jobs_run_status(jobs)
-    save_jobs(run_dir, jobs)
+        if status == "dispatched":
+            dispatch = page.get("dispatch") or {}
+            expected_agent_id = dispatch.get("agent_id")
+            if not args.confirm_lost:
+                raise SystemExit(
+                    f"{page['page_id']} is still dispatched. Do not reset active workers because they are slow. "
+                    "Use --confirm-lost with --agent-id only after explicit worker failure, terminal state, "
+                    "user cancellation, or lost-worker verification."
+                )
+            if not args.agent_id:
+                raise SystemExit(f"{page['page_id']} dispatched reset requires --agent-id.")
+            if expected_agent_id and args.agent_id != expected_agent_id:
+                raise SystemExit(
+                    f"Agent id mismatch for {page['page_id']}: "
+                    f"dispatch={expected_agent_id} reset={args.agent_id}"
+                )
+        page["status"] = "pending"
+        page["dispatch"] = None
+        page["result"] = None
+        page["reset_at"] = now_iso()
+        update_jobs_run_status(jobs)
+        save_jobs(run_dir, jobs)
     print(
         json.dumps(
             {
