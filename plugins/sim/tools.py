@@ -13,8 +13,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
+from threading import RLock
 from typing import Any, Dict, List
+
+from plugins.sim.editable_ppt_worker import (
+    WORKER_CONTEXT_KEY,
+    WORKER_TOOLSET,
+    fail_worker_execution,
+    has_worker_execution_context,
+)
 
 AGENT_CODE_ENUM = [
     "chief_director",
@@ -107,6 +116,13 @@ DEFAULT_PPT_IMAGE_CONCURRENCY = 3
 DEFAULT_PPT_IMAGE_MAX_ATTEMPTS = 3
 DEFAULT_PPT_COMMAND_TIMEOUT_SECONDS = 60 * 60
 DEFAULT_EDITABLE_PPT_COMMAND_TIMEOUT_SECONDS = 2 * 60 * 60
+MAX_EDITABLE_PAGE_WORKERS = 20
+_EDITABLE_PAGE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=MAX_EDITABLE_PAGE_WORKERS,
+    thread_name_prefix="editable-page",
+)
+_EDITABLE_PAGE_FUTURES: Dict[str, Future[Dict[str, Any]]] = {}
+_EDITABLE_PAGE_FUTURES_LOCK = RLock()
 PPT_BACKEND_LABEL = "codex-ppt/scripts/image_gen.py"
 PPT_PROVIDER_LABEL = "evolink"
 
@@ -589,7 +605,13 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                                 "nodeId": {"type": "string"},
                                 "kind": {
                                     "type": "string",
-                                    "enum": ["text", "image", "video", "audio", "presentation"],
+                                    "enum": [
+                                        "text",
+                                        "image",
+                                        "video",
+                                        "audio",
+                                        "presentation",
+                                    ],
                                 },
                                 "title": {"type": "string"},
                                 "content": {
@@ -625,7 +647,13 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                                 "title": {"type": "string"},
                                 "kindHint": {
                                     "type": "string",
-                                    "enum": ["text", "image", "video", "audio", "presentation"],
+                                    "enum": [
+                                        "text",
+                                        "image",
+                                        "video",
+                                        "audio",
+                                        "presentation",
+                                    ],
                                 },
                                 "content": {
                                     "type": "object",
@@ -712,7 +740,10 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                                     "type": "object",
                                     "properties": {
                                         "node": {
-                                            "oneOf": [{"type": "string"}, SIM_NODE_REF_SCHEMA]
+                                            "oneOf": [
+                                                {"type": "string"},
+                                                SIM_NODE_REF_SCHEMA,
+                                            ]
                                         },
                                         "x": {"type": "number"},
                                         "y": {"type": "number"},
@@ -1210,8 +1241,11 @@ SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA: Dict[str, Any] = {
     "name": "sim_presentation_editable_runtime",
     "description": (
         "Run the vendored image-to-editable-ppt runtime for editable PPT rebuild jobs. "
-        "Use this for local doctor/setup checks and for deterministic run stages such as "
-        "prepare, next, status, dispatch, record, reset, hints, and finalize. This tool "
+        "Use this for local doctor/setup checks and deterministic parent stages such as "
+        "prepare, next, page_prompt, status, reconcile, hints, and finalize. Use page_prompt "
+        "after next returns a page; it atomically claims the page and delegates to a runtime-bound "
+        "worker with page-scoped tools. Worker identity and artifact paths never come from model "
+        "arguments. This tool "
         "bridges Hermes to the local editppt runtime; it does not upload artifacts back "
         "to SIM by itself."
     ),
@@ -1225,10 +1259,11 @@ SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA: Dict[str, Any] = {
                     "setup",
                     "prepare",
                     "next",
+                    "page_prompt",
+                    "start_pages",
                     "status",
-                    "dispatch",
-                    "record",
-                    "reset",
+                    "join",
+                    "reconcile",
                     "hints",
                     "finalize",
                 ],
@@ -1253,19 +1288,7 @@ SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA: Dict[str, Any] = {
             },
             "pageId": {
                 "type": "string",
-                "description": "Page id such as page_001, or page number such as 1, for dispatch/record/reset.",
-            },
-            "agentId": {
-                "type": "string",
-                "description": "Worker/runtime agent id for dispatch/record/reset when required by the runtime.",
-            },
-            "promptFile": {
-                "type": "string",
-                "description": "Prompt file path for dispatch. Must resolve inside the page directory.",
-            },
-            "pageResult": {
-                "type": "string",
-                "description": "Optional page_result.json path for record.",
+                "description": "Page id such as page_001, or page number such as 1, for page_prompt.",
             },
             "maxConcurrentPages": {
                 "type": "integer",
@@ -1299,15 +1322,45 @@ SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA: Dict[str, Any] = {
             },
             "local": {
                 "type": "boolean",
-                "description": "For dispatch: claim a single-page run for main-agent local reconstruction.",
+                "description": "For page_prompt: require that the prepared run contains exactly one page.",
             },
-            "agentNickname": {
-                "type": "string",
-                "description": "Optional human-readable worker label for dispatch.",
+            "pageIds": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 20,
+                "uniqueItems": True,
+                "description": "Optional explicit pending pages for start_pages.",
             },
-            "confirmLost": {
+            "executionIds": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 20,
+                "uniqueItems": True,
+                "description": "Execution ids returned by start_pages for join.",
+            },
+            "count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "description": "Maximum pending pages to claim in one start_pages call.",
+            },
+            "waitSeconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 60,
+                "description": "Maximum bounded wait for join.",
+            },
+            "confirmLegacyLost": {
                 "type": "boolean",
-                "description": "For reset: confirm the recorded worker is lost/inactive before resetting a dispatched page.",
+                "description": "For reconcile only: explicitly release legacy active pages that predate trusted execution contexts.",
+            },
+            "heartbeatTimeoutSeconds": {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 86400,
+                "description": "For reconcile: age after which an execution heartbeat is stale.",
             },
             "traceId": {
                 "type": "string",
@@ -1315,6 +1368,30 @@ SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA: Dict[str, Any] = {
             },
         },
         "required": ["operation"],
+        "additionalProperties": False,
+    },
+}
+
+SIM_PRESENTATION_EDITABLE_SOURCE_PREPARE_SCHEMA: Dict[str, Any] = {
+    "name": "sim_presentation_editable_source_prepare",
+    "description": "Download a SIM PPTX artifact URL into Hermes' editable-PPT work cache and return a local inputPath for sim_presentation_editable_runtime prepare.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "sourceUrl": {
+                "type": "string",
+                "description": "HTTPS URL of the original SIM PPTX artifact.",
+            },
+            "fileName": {
+                "type": "string",
+                "description": "Optional PPTX file name for the local work file.",
+            },
+            "traceId": {
+                "type": "string",
+                "description": "Optional trace id for cache isolation.",
+            },
+        },
+        "required": ["sourceUrl"],
         "additionalProperties": False,
     },
 }
@@ -1807,6 +1884,41 @@ def _post_sim_internal(
         return _error("SIM internal API timed out")
 
 
+def _get_sim_runtime_config(
+    consumer: str, capability: str, family: str, timeout: int = 15
+) -> Optional[Dict[str, Any]]:
+    if not check_sim_requirements():
+        return None
+
+    query = urllib.parse.urlencode({
+        "consumer": consumer,
+        "capability": capability,
+        "family": family,
+    })
+    request = urllib.request.Request(
+        f"{_base_url()}/api/internal/hermes/runtime-config?{query}",
+        headers={"X-Sim-Service-Token": _service_token()},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+    ):
+        return None
+
+    config = payload.get("config") if isinstance(payload, dict) else None
+    if not isinstance(config, dict):
+        return None
+    if not isinstance(config.get("apiKey"), str) or not config["apiKey"]:
+        return None
+    return config
+
+
 def _headers_to_dict(headers: Any) -> Dict[str, str]:
     if not headers:
         return {}
@@ -2071,7 +2183,9 @@ def _resolve_artifact_path(raw_path: Any, root: Path, label: str) -> Path:
 def _artifact_content_type(path: Path, fallback: str) -> str:
     suffix = path.suffix.lower()
     if suffix == ".pptx":
-        return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        return (
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        )
     if suffix == ".png":
         return "image/png"
     if suffix in {".jpg", ".jpeg"}:
@@ -2128,13 +2242,11 @@ def _resolve_codex_ppt_skill_root() -> Path:
     candidates = []
     if configured:
         candidates.append(Path(configured).expanduser())
-    candidates.extend(
-        [
-            _repo_root() / "plugins" / "sim" / "vendor" / "codex-ppt",
-            _repo_root() / "vendor" / "codex-ppt-skill" / "skills" / "codex-ppt",
-            _repo_root().parent / "codex-ppt-skill" / "skills" / "codex-ppt",
-        ]
-    )
+    candidates.extend([
+        _repo_root() / "plugins" / "sim" / "vendor" / "codex-ppt",
+        _repo_root() / "vendor" / "codex-ppt-skill" / "skills" / "codex-ppt",
+        _repo_root().parent / "codex-ppt-skill" / "skills" / "codex-ppt",
+    ])
 
     for candidate in candidates:
         root = candidate.resolve()
@@ -2146,8 +2258,7 @@ def _resolve_codex_ppt_skill_root() -> Path:
     searched = [str(path) for path in candidates]
     raise ValueError(
         "codex-ppt skill root not found. Set SIM_PPT_CODEX_SKILL_ROOT to "
-        "the directory containing SKILL.md. Searched: "
-        + ", ".join(searched)
+        "the directory containing SKILL.md. Searched: " + ", ".join(searched)
     )
 
 
@@ -2156,24 +2267,26 @@ def _resolve_editable_ppt_skill_root() -> Path:
     candidates = []
     if configured:
         candidates.append(Path(configured).expanduser())
-    candidates.extend(
-        [
-            _repo_root() / "plugins" / "sim" / "vendor" / "image-to-editable-ppt",
-            _repo_root().parent / "image-to-editable-ppt-skill" / "skills" / "image-to-editable-ppt",
-            _repo_root().parent / "image-to-editable-ppt",
-        ]
-    )
+    candidates.extend([
+        _repo_root() / "plugins" / "sim" / "vendor" / "image-to-editable-ppt",
+        _repo_root().parent
+        / "image-to-editable-ppt-skill"
+        / "skills"
+        / "image-to-editable-ppt",
+        _repo_root().parent / "image-to-editable-ppt",
+    ])
 
     for candidate in candidates:
         root = candidate.resolve()
-        if (root / "SKILL.md").is_file() and (root / "cli" / "editppt" / "cli.py").is_file():
+        if (root / "SKILL.md").is_file() and (
+            root / "cli" / "editppt" / "cli.py"
+        ).is_file():
             return root
 
     searched = [str(path) for path in candidates]
     raise ValueError(
         "image-to-editable-ppt skill root not found. Set SIM_PPT_EDITABLE_SKILL_ROOT to "
-        "the directory containing SKILL.md. Searched: "
-        + ", ".join(searched)
+        "the directory containing SKILL.md. Searched: " + ", ".join(searched)
     )
 
 
@@ -2289,6 +2402,47 @@ def _editable_cli_entrypoint(skill_root: Path) -> Path:
     return entrypoint
 
 
+def _build_editable_ppt_image_env() -> Dict[str, str]:
+    child_env = os.environ.copy()
+    managed_config = _get_sim_runtime_config("hermes-ppt", "image", "ppt")
+    if managed_config:
+        child_env.update({
+            "OPENAI_API_KEY": managed_config["apiKey"],
+            "OPENAI_BASE_URL": (
+                managed_config.get("baseUrl") or DEFAULT_PPT_IMAGE_BASE_URL
+            ),
+            "IMAGE_TO_EDITABLE_PPT_IMAGE_PROVIDER": str(
+                managed_config.get("providerId") or ""
+            ),
+            "IMAGE_TO_EDITABLE_PPT_IMAGE_MODEL": (
+                managed_config.get("defaultModelId") or DEFAULT_PPT_IMAGE_MODEL
+            ),
+        })
+        return child_env
+
+    _key_source, compatible_key = _first_env_value(
+        "SIM_PPT_EVOLINK_API_KEY",
+        "EVOLINK_API_KEY",
+        "CONTENT_IMAGE_GEMINI_API_KEY",
+    )
+    if compatible_key:
+        child_env.update({
+            "OPENAI_API_KEY": compatible_key,
+            "OPENAI_BASE_URL": DEFAULT_PPT_IMAGE_BASE_URL,
+            "IMAGE_TO_EDITABLE_PPT_IMAGE_PROVIDER": "evolink",
+            "IMAGE_TO_EDITABLE_PPT_IMAGE_MODEL": DEFAULT_PPT_IMAGE_MODEL,
+        })
+        return child_env
+
+    if child_env.get("OPENAI_API_KEY") and not child_env.get(
+        "IMAGE_TO_EDITABLE_PPT_IMAGE_MODEL"
+    ):
+        child_env["IMAGE_TO_EDITABLE_PPT_IMAGE_MODEL"] = child_env.get(
+            "CODEX_PPT_IMAGE_MODEL", DEFAULT_PPT_IMAGE_MODEL
+        )
+    return child_env
+
+
 def _run_editable_ppt_cli(
     command: List[str],
     *,
@@ -2297,10 +2451,13 @@ def _run_editable_ppt_cli(
     skill_root = _resolve_editable_ppt_skill_root()
     python_exe = _resolve_editable_ppt_python()
     entrypoint = _editable_cli_entrypoint(skill_root)
+    child_env = os.environ.copy()
+    if command[:2] in (["image", "generate"], ["image", "edit"]):
+        child_env = _build_editable_ppt_image_env()
     return _run_subprocess(
         [python_exe, str(entrypoint), *command],
         cwd=skill_root / "cli",
-        env=os.environ.copy(),
+        env=child_env,
         timeout=timeout,
     )
 
@@ -2315,7 +2472,659 @@ def _maybe_parse_json_output(value: str) -> Any:
         return None
 
 
+class EditableRuntimeError(RuntimeError):
+    """Structured editable-runtime failure that preserves its root cause."""
+
+    def __init__(self, code: str, detail: str, retryable: bool = False) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.retryable = retryable
+
+
+def _run_editable_execution(command: List[str], *, timeout: int = 60) -> Dict[str, Any]:
+    result = _run_editable_ppt_cli(["run", "execution", *command], timeout=timeout)
+    payload = _maybe_parse_json_output(result.stdout)
+    if isinstance(payload, dict) and payload.get("success") is False:
+        raise EditableRuntimeError(
+            str(payload.get("errorCode") or "LEASE_LOST"),
+            str(payload.get("error") or "Editable page execution failed"),
+            payload.get("retryable") is True,
+        )
+    if result.returncode != 0 or not isinstance(payload, dict):
+        detail = _clip_command_output(result.stderr or result.stdout, 2000)
+        raise EditableRuntimeError(
+            "LEASE_LOST", detail or "Editable page execution returned invalid output"
+        )
+    return payload
+
+
+def _prepare_editable_page_worker(
+    args: Dict[str, Any], *, timeout: int
+) -> Dict[str, Any]:
+    run_dir_raw = str(args.get("runDir") or "").strip()
+    page_id_raw = str(args.get("pageId") or "").strip()
+    if not run_dir_raw or not page_id_raw:
+        raise ValueError("page_prompt requires runDir and pageId")
+
+    run_dir = Path(run_dir_raw).expanduser().resolve()
+    skill_root = _resolve_editable_ppt_skill_root()
+    prompt_builder = skill_root / "scripts" / "build-page-worker-prompt.py"
+    if not prompt_builder.is_file():
+        raise ValueError(f"Editable PPT page prompt builder not found: {prompt_builder}")
+
+    result = _run_subprocess(
+        [
+            _resolve_editable_ppt_python(),
+            str(prompt_builder),
+            str(run_dir),
+            "--page",
+            page_id_raw,
+            "--out",
+            "worker-prompt.md",
+        ],
+        cwd=skill_root,
+        env=os.environ.copy(),
+        timeout=timeout,
+    )
+    payload = _maybe_parse_json_output(result.stdout)
+    if result.returncode != 0 or not isinstance(payload, dict):
+        detail = _clip_command_output(result.stderr or result.stdout, 4000)
+        raise ValueError(f"Failed to build editable PPT page prompt: {detail}")
+
+    prompt_file = Path(str(payload.get("prompt_file") or "")).expanduser().resolve()
+    try:
+        prompt_file.relative_to(run_dir)
+    except ValueError as exc:
+        raise ValueError("Generated page prompt must stay inside the editable run") from exc
+    if not prompt_file.is_file():
+        raise ValueError(f"Editable PPT page prompt was not created: {prompt_file}")
+
+    page_id = str(payload.get("page_id") or page_id_raw).strip()
+    try:
+        prompt_content = prompt_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError("Generated editable PPT worker prompt is unreadable") from exc
+    if not prompt_content:
+        raise ValueError("Generated editable PPT worker prompt is empty")
+    worker_task = "\n".join(
+        [
+            "BEGIN EDITABLE PAGE WORKER INSTRUCTIONS",
+            prompt_content,
+            "END EDITABLE PAGE WORKER INSTRUCTIONS",
+        ]
+    )
+
+    return {
+        "runDir": str(run_dir),
+        "pageId": page_id,
+        "promptFile": str(prompt_file),
+        "workerTask": worker_task,
+        "local": args.get("local") is True,
+        "traceId": args.get("traceId") or None,
+    }
+
+
+def _claim_editable_page_execution(prepared: Dict[str, Any]) -> Dict[str, str]:
+    command = [
+        "claim",
+        str(prepared["runDir"]),
+        "--page",
+        str(prepared["pageId"]),
+        "--prompt-file",
+        str(prepared["promptFile"]),
+    ]
+    if prepared.get("local") is True:
+        command.append("--local")
+    payload = _run_editable_execution(command)
+    raw_context = payload.get("context")
+    if not isinstance(raw_context, dict):
+        raise EditableRuntimeError("LEASE_LOST", "Execution claim returned no context")
+    required = (
+        "executionId",
+        "leaseId",
+        "runDir",
+        "pageId",
+        "promptHash",
+        "pageRequestHash",
+    )
+    context: Dict[str, str] = {}
+    for key in required:
+        value = raw_context.get(key)
+        if not isinstance(value, str) or not value:
+            raise EditableRuntimeError(
+                "LEASE_LOST", f"Execution claim context is missing {key}"
+            )
+        context[key] = value
+    return context
+
+
+def _execution_args(operation: str, context: Dict[str, str]) -> List[str]:
+    return [
+        operation,
+        context["runDir"],
+        "--execution-id",
+        context["executionId"],
+        "--lease-id",
+        context["leaseId"],
+    ]
+
+
+def _execution_failure_response(
+    prepared: Dict[str, Any], context: Dict[str, str], execution: Dict[str, Any]
+) -> Dict[str, Any]:
+    failure = execution.get("failure")
+    if not isinstance(failure, dict):
+        failure = {
+            "code": "WORKER_EXITED_WITHOUT_RESULT",
+            "detail": "Editable page worker exited without a structured result",
+        }
+    code = str(failure.get("code") or "WORKER_EXITED_WITHOUT_RESULT")
+    detail = str(failure.get("detail") or "Editable page worker failed")
+    blocked = execution.get("blocked") is True
+    return {
+        "success": False,
+        "operation": "page_prompt",
+        "runDir": prepared["runDir"],
+        "pageId": prepared["pageId"],
+        "executionId": context["executionId"],
+        "error": detail,
+        "errorCode": code,
+        "retryable": not blocked,
+        "blocked": blocked,
+        "traceId": prepared.get("traceId"),
+    }
+
+
+def _delegate_editable_page_worker(
+    prepared: Dict[str, Any], context: Dict[str, str], *, parent_agent: Any
+) -> Dict[str, Any]:
+    if parent_agent is None:
+        raise ValueError(
+            "multi-page page_prompt requires an agent runtime with internal delegation support"
+        )
+
+    child, child_identity = _build_editable_page_child(
+        prepared, context, parent_agent=parent_agent
+    )
+    return _run_editable_page_child(
+        prepared,
+        context,
+        child,
+        child_identity,
+        parent_agent=parent_agent,
+    )
+
+
+def _end_claimed_execution(
+    context: Dict[str, str], child_identity: Dict[str, str], code: str, detail: str
+) -> Dict[str, Any] | None:
+    command = [
+        *_execution_args(
+            "fail" if child_identity.get("bound") == "true" else "abort", context
+        ),
+        *(
+            ["--child-task-id", child_identity["childTaskId"]]
+            if child_identity.get("bound") == "true"
+            else []
+        ),
+        "--code",
+        code,
+        "--detail",
+        detail,
+    ]
+    try:
+        payload = _run_editable_execution(command)
+        failed_context = payload.get("context")
+        if isinstance(failed_context, dict) and failed_context.get("state") == "failed":
+            _run_editable_execution(
+                [*_execution_args("release", context), "--terminal-proof"]
+            )
+        return failed_context if isinstance(failed_context, dict) else None
+    except EditableRuntimeError:
+        return None
+
+
+def _build_editable_page_child(
+    prepared: Dict[str, Any], context: Dict[str, str], *, parent_agent: Any
+) -> tuple[Any, Dict[str, str]]:
+    from tools.delegate_tool import build_trusted_internal_child
+
+    child_identity: Dict[str, str] = {}
+
+    def bind_child(child: Any) -> None:
+        child_task_id = str(getattr(child, "_subagent_id", "")).strip()
+        if not child_task_id:
+            raise EditableRuntimeError("LEASE_LOST", "Created page worker has no task id")
+        child_identity["childTaskId"] = child_task_id
+        _run_editable_execution(
+            [
+                *_execution_args("bind", context),
+                "--child-task-id",
+                child_task_id,
+            ]
+        )
+        child_identity["bound"] = "true"
+
+    try:
+        child = build_trusted_internal_child(
+            goal=str(prepared["workerTask"]),
+            toolsets=[WORKER_TOOLSET],
+            parent_agent=parent_agent,
+            runtime_context={WORKER_CONTEXT_KEY: context},
+            child_created_callback=bind_child,
+        )
+        return child, child_identity
+    except Exception as exc:
+        detail = _clip_command_output(str(exc), 2000)
+        code = (
+            "DELEGATION_DEPTH_LIMIT"
+            if "delegation depth limit" in detail.lower()
+            else "WORKER_EXITED_WITHOUT_RESULT"
+        )
+        _end_claimed_execution(context, child_identity, code, detail)
+        raise EditableRuntimeError(code, detail, code != "DELEGATION_DEPTH_LIMIT") from exc
+
+
+def _finish_editable_page_child(
+    prepared: Dict[str, Any],
+    context: Dict[str, str],
+    child_identity: Dict[str, str],
+    entry: Dict[str, Any],
+) -> Dict[str, Any]:
+    execution_payload = _run_editable_execution(
+        _execution_args("inspect", context)
+    )
+    execution = execution_payload.get("context")
+    if not isinstance(execution, dict):
+        raise EditableRuntimeError("LEASE_LOST", "Execution inspection returned no context")
+    if execution.get("state") != "completed":
+        child_task_id = child_identity.get("childTaskId")
+        if execution.get("state") in {"starting", "dispatched", "running", "recording"}:
+            detail = _clip_command_output(
+                str(entry.get("error") or entry.get("summary") or "Worker exited without completing"),
+                2000,
+            )
+            code = (
+                "DELEGATION_DEPTH_LIMIT"
+                if "delegation depth limit" in detail.lower()
+                else "WORKER_EXITED_WITHOUT_RESULT"
+            )
+            execution = (
+                _end_claimed_execution(context, child_identity, code, detail)
+                or execution
+            )
+        elif execution.get("state") == "failed" and execution.get("blocked") is not True:
+            _run_editable_execution(
+                [*_execution_args("release", context), "--terminal-proof"]
+            )
+        return _execution_failure_response(prepared, context, execution)
+
+    return {
+        "success": True,
+        "operation": "page_prompt",
+        "runDir": str(prepared["runDir"]),
+        "pageId": prepared["pageId"],
+        "executionId": context["executionId"],
+        "workerStatus": entry.get("status"),
+        "workerSummary": entry.get("summary"),
+        "nextAction": {
+            "tool": "sim_presentation_editable_runtime",
+            "args": {
+                "operation": "next",
+                "runDir": str(prepared["runDir"]),
+            },
+        },
+        "traceId": prepared.get("traceId"),
+    }
+
+
+def _run_editable_page_child(
+    prepared: Dict[str, Any],
+    context: Dict[str, str],
+    child: Any,
+    child_identity: Dict[str, str],
+    *,
+    parent_agent: Any,
+) -> Dict[str, Any]:
+    from tools.delegate_tool import run_trusted_internal_child
+
+    try:
+        entry = run_trusted_internal_child(
+            goal=str(prepared["workerTask"]), child=child, parent_agent=parent_agent
+        )
+    except Exception as exc:
+        entry = {
+            "status": "error",
+            "summary": None,
+            "error": _clip_command_output(str(exc), 2000),
+        }
+    if not isinstance(entry, dict):
+        entry = {"status": "error", "error": "Worker returned an invalid result"}
+    return _finish_editable_page_child(prepared, context, child_identity, entry)
+
+
+def _pending_editable_pages(args: Dict[str, Any]) -> tuple[Path, List[str]]:
+    run_dir_raw = str(args.get("runDir") or "").strip()
+    if not run_dir_raw:
+        raise ValueError("start_pages requires runDir")
+    run_dir = Path(run_dir_raw).expanduser().resolve()
+    jobs_path = run_dir / "page_jobs.json"
+    try:
+        jobs = json.loads(jobs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Editable PPT run state is invalid: {jobs_path}") from exc
+    pages = jobs.get("pages") if isinstance(jobs, dict) else None
+    if not isinstance(pages, list):
+        raise ValueError("Editable PPT run state has no pages")
+    requested = args.get("pageIds")
+    if requested is not None and not isinstance(requested, list):
+        raise ValueError("pageIds must be an array")
+    requested_ids = {str(item).strip() for item in requested or [] if str(item).strip()}
+    pending = [
+        str(page.get("page_id") or "")
+        for page in pages
+        if isinstance(page, dict)
+        and page.get("status") == "pending"
+        and (
+            not requested_ids
+            or str(page.get("page_id") or "") in requested_ids
+            or str(page.get("page_id") or "").removeprefix("page_").lstrip("0")
+            in requested_ids
+        )
+    ]
+    count = args.get("count")
+    if count is not None and (not isinstance(count, int) or isinstance(count, bool)):
+        raise ValueError("count must be an integer")
+    return run_dir, pending[: count or MAX_EDITABLE_PAGE_WORKERS]
+
+
+def _remember_editable_page_future(
+    execution_id: str, future: Future[Dict[str, Any]]
+) -> None:
+    with _EDITABLE_PAGE_FUTURES_LOCK:
+        _EDITABLE_PAGE_FUTURES[execution_id] = future
+        if len(_EDITABLE_PAGE_FUTURES) > 200:
+            for old_id, old_future in list(_EDITABLE_PAGE_FUTURES.items()):
+                if old_future.done() and old_id != execution_id:
+                    _EDITABLE_PAGE_FUTURES.pop(old_id, None)
+                if len(_EDITABLE_PAGE_FUTURES) <= 160:
+                    break
+
+
+def _start_editable_pages(
+    args: Dict[str, Any], *, parent_agent: Any, timeout: int
+) -> Dict[str, Any]:
+    if parent_agent is None:
+        raise ValueError("start_pages requires an agent runtime with internal delegation support")
+    run_dir, page_ids = _pending_editable_pages(args)
+    scheduled = []
+    rejected = []
+    for page_id in page_ids:
+        prepared_args = {
+            "operation": "page_prompt",
+            "runDir": str(run_dir),
+            "pageId": page_id,
+            "traceId": args.get("traceId"),
+        }
+        try:
+            prepared = _prepare_editable_page_worker(prepared_args, timeout=timeout)
+            context = _claim_editable_page_execution(prepared)
+            child, child_identity = _build_editable_page_child(
+                prepared, context, parent_agent=parent_agent
+            )
+            try:
+                future = _EDITABLE_PAGE_EXECUTOR.submit(
+                    _run_editable_page_child,
+                    prepared,
+                    context,
+                    child,
+                    child_identity,
+                    parent_agent=parent_agent,
+                )
+            except Exception as exc:
+                from tools.delegate_tool import discard_trusted_internal_child
+
+                discard_trusted_internal_child(
+                    child=child, parent_agent=parent_agent
+                )
+                detail = _clip_command_output(str(exc), 2000)
+                _end_claimed_execution(
+                    context,
+                    child_identity,
+                    "WORKER_EXITED_WITHOUT_RESULT",
+                    detail,
+                )
+                raise EditableRuntimeError(
+                    "WORKER_EXITED_WITHOUT_RESULT", detail, True
+                ) from exc
+            _remember_editable_page_future(context["executionId"], future)
+            scheduled.append(
+                {
+                    "pageId": page_id,
+                    "executionId": context["executionId"],
+                    "state": "dispatched",
+                }
+            )
+        except EditableRuntimeError as exc:
+            rejected.append(
+                {
+                    "pageId": page_id,
+                    "errorCode": exc.code,
+                    "error": exc.detail,
+                    "retryable": exc.retryable,
+                }
+            )
+            if exc.code == "LEASE_LOST" and exc.retryable:
+                break
+        except (OSError, ValueError) as exc:
+            rejected.append(
+                {
+                    "pageId": page_id,
+                    "errorCode": "SIM_PRESENTATION_EDITABLE_RUNTIME_INVALID",
+                    "error": str(exc),
+                    "retryable": False,
+                }
+            )
+    execution_ids = [item["executionId"] for item in scheduled]
+    return {
+        "success": bool(scheduled) or not page_ids,
+        "operation": "start_pages",
+        "runDir": str(run_dir),
+        "scheduled": scheduled,
+        "rejected": rejected,
+        "nextAction": {
+            "tool": "sim_presentation_editable_runtime",
+            "args": {
+                "operation": "join",
+                "runDir": str(run_dir),
+                "executionIds": execution_ids,
+                "waitSeconds": 30,
+            },
+        }
+        if execution_ids
+        else {
+            "tool": "sim_presentation_editable_runtime",
+            "args": {"operation": "status", "runDir": str(run_dir)},
+        },
+        "traceId": args.get("traceId") or None,
+    }
+
+
+def _join_editable_pages(args: Dict[str, Any]) -> Dict[str, Any]:
+    run_dir_raw = str(args.get("runDir") or "").strip()
+    execution_ids = args.get("executionIds")
+    if not run_dir_raw:
+        raise ValueError("join requires runDir")
+    if execution_ids is not None and not isinstance(execution_ids, list):
+        raise ValueError("executionIds must be an array")
+    run_dir = str(Path(run_dir_raw).expanduser().resolve())
+    normalized_ids = [
+        str(item).strip() for item in execution_ids or [] if str(item).strip()
+    ]
+    if not normalized_ids:
+        status = _run_editable_ppt_cli(
+            ["run", "status", run_dir, "--json"], timeout=60
+        )
+        parsed = _maybe_parse_json_output(status.stdout)
+        if status.returncode != 0 or not isinstance(parsed, dict):
+            detail = _clip_command_output(status.stderr or status.stdout, 2000)
+            raise EditableRuntimeError(
+                "PAGE_VALIDATION_FAILED",
+                detail or "Editable PPT status returned invalid output",
+            )
+        return {
+            "success": True,
+            "operation": "join",
+            "runDir": run_dir,
+            "terminal": False,
+            "executions": [],
+            "status": parsed,
+            "nextAction": {
+                "tool": "sim_presentation_editable_runtime",
+                "args": {"operation": "next", "runDir": run_dir},
+            },
+            "traceId": args.get("traceId") or None,
+        }
+    wait_seconds = args.get("waitSeconds", 0)
+    if not isinstance(wait_seconds, int) or isinstance(wait_seconds, bool):
+        raise ValueError("waitSeconds must be an integer")
+    with _EDITABLE_PAGE_FUTURES_LOCK:
+        futures = [
+            _EDITABLE_PAGE_FUTURES[execution_id]
+            for execution_id in normalized_ids
+            if execution_id in _EDITABLE_PAGE_FUTURES
+        ]
+    if futures and wait_seconds > 0:
+        wait(futures, timeout=min(wait_seconds, 60))
+
+    executions = []
+    terminal = True
+    for execution_id in normalized_ids:
+        try:
+            payload = _run_editable_execution(
+                ["inspect", run_dir, "--execution-id", execution_id]
+            )
+            context = payload.get("context")
+            if not isinstance(context, dict):
+                raise EditableRuntimeError("LEASE_LOST", "Execution has no context")
+            state = str(context.get("state") or "unknown")
+            terminal = terminal and state in {"completed", "failed"}
+            executions.append(
+                {
+                    "executionId": execution_id,
+                    "pageId": context.get("pageId"),
+                    "state": state,
+                    "failure": context.get("failure"),
+                    "blocked": context.get("blocked") is True,
+                }
+            )
+        except EditableRuntimeError as exc:
+            terminal = False
+            executions.append(
+                {
+                    "executionId": execution_id,
+                    "state": "unknown",
+                    "errorCode": exc.code,
+                    "error": exc.detail,
+                }
+            )
+    return {
+        "success": True,
+        "operation": "join",
+        "runDir": run_dir,
+        "terminal": terminal,
+        "executions": executions,
+        "nextAction": {
+            "tool": "sim_presentation_editable_runtime",
+            "args": {"operation": "next" if terminal else "status", "runDir": run_dir},
+        },
+        "traceId": args.get("traceId") or None,
+    }
+
+
+def _add_editable_runtime_next_action(
+    response: Dict[str, Any], *, operation: str, parsed_output: Any
+) -> None:
+    run_dir = str(response.get("runDir") or "").strip()
+    if operation == "prepare" and run_dir:
+        response["nextAction"] = {
+            "tool": "sim_presentation_editable_runtime",
+            "args": {"operation": "next", "runDir": run_dir},
+        }
+        return
+
+    if operation != "next" or not isinstance(parsed_output, dict):
+        return
+
+    next_run_dir = str(parsed_output.get("run_dir") or run_dir).strip()
+    stage = str(parsed_output.get("stage") or "").strip()
+    if stage in {"dispatch_pages", "rebuild_page_locally"}:
+        pages = [
+            str(page).strip()
+            for page in parsed_output.get("suggested_pages", [])
+            if str(page).strip()
+        ]
+        if not pages:
+            response["nextAction"] = {
+                "tool": "sim_presentation_editable_runtime",
+                "args": {"operation": "status", "runDir": next_run_dir},
+            }
+            return
+        if stage == "rebuild_page_locally":
+            response["nextAction"] = {
+                "tool": "sim_presentation_editable_runtime",
+                "args": {
+                    "operation": "page_prompt",
+                    "runDir": next_run_dir,
+                    "pageId": pages[0],
+                    "local": True,
+                },
+            }
+        else:
+            response["nextAction"] = {
+                "tool": "sim_presentation_editable_runtime",
+                "args": {
+                    "operation": "start_pages",
+                    "runDir": next_run_dir,
+                    "pageIds": pages,
+                    "count": len(pages),
+                },
+                "then": "Use the returned join action to observe persisted page outcomes.",
+            }
+    elif stage == "finalize":
+        response["nextAction"] = {
+            "tool": "sim_presentation_editable_runtime",
+            "args": {"operation": "finalize", "runDir": next_run_dir},
+        }
+    elif stage == "wait":
+        response["nextAction"] = {
+            "tool": "sim_presentation_editable_runtime",
+            "args": {"operation": "status", "runDir": next_run_dir},
+            "then": "Wait for active page workers; call next again after they finish.",
+        }
+
+
 def _build_codex_ppt_image_env() -> tuple[Dict[str, str], Dict[str, str]]:
+    managed_config = _get_sim_runtime_config("hermes-ppt", "image", "ppt")
+    if managed_config:
+        model = managed_config.get("defaultModelId") or DEFAULT_PPT_IMAGE_MODEL
+        base_url = managed_config.get("baseUrl") or DEFAULT_PPT_IMAGE_BASE_URL
+        child_env = os.environ.copy()
+        child_env.update({
+            "OPENAI_API_KEY": managed_config["apiKey"],
+            "OPENAI_BASE_URL": base_url,
+            "CODEX_PPT_IMAGE_MODEL": model,
+        })
+        return child_env, {
+            "backend": PPT_BACKEND_LABEL,
+            "provider": str(managed_config.get("providerId") or PPT_PROVIDER_LABEL),
+            "baseUrl": base_url,
+            "model": model,
+            "apiKeySource": "sim-managed",
+            "configVersion": managed_config.get("configVersion"),
+        }
+
     key_source, api_key = _first_env_value(
         "SIM_PPT_EVOLINK_API_KEY",
         "EVOLINK_API_KEY",
@@ -2328,13 +3137,11 @@ def _build_codex_ppt_image_env() -> tuple[Dict[str, str], Dict[str, str]]:
         )
 
     child_env = os.environ.copy()
-    child_env.update(
-        {
-            "OPENAI_API_KEY": api_key,
-            "OPENAI_BASE_URL": DEFAULT_PPT_IMAGE_BASE_URL,
-            "CODEX_PPT_IMAGE_MODEL": DEFAULT_PPT_IMAGE_MODEL,
-        }
-    )
+    child_env.update({
+        "OPENAI_API_KEY": api_key,
+        "OPENAI_BASE_URL": DEFAULT_PPT_IMAGE_BASE_URL,
+        "CODEX_PPT_IMAGE_MODEL": DEFAULT_PPT_IMAGE_MODEL,
+    })
     return child_env, {
         "backend": PPT_BACKEND_LABEL,
         "provider": PPT_PROVIDER_LABEL,
@@ -2370,7 +3177,9 @@ def _resolve_presentation_project_dir_for_generation(args: Dict[str, Any]) -> Pa
             project_dir = Path.cwd() / project_dir
         return project_dir.resolve()
 
-    work_dir = Path(os.getenv("SIM_PPT_WORK_DIR") or _sim_presentation_cache_dir()).expanduser()
+    work_dir = Path(
+        os.getenv("SIM_PPT_WORK_DIR") or _sim_presentation_cache_dir()
+    ).expanduser()
     deck_name = _normalize_deck_name(args)
     return (work_dir / f"{deck_name}-{uuid.uuid4().hex[:8]}").resolve()
 
@@ -2397,7 +3206,11 @@ def _prepare_slide_jobs(args: Dict[str, Any], project_dir: Path) -> Dict[str, An
         if not isinstance(raw_slide, dict):
             raise ValueError("each slide must be an object")
         index = raw_slide.get("index")
-        if not isinstance(index, int) or index < 1 or index > MAX_PRESENTATION_SLIDE_JOBS:
+        if (
+            not isinstance(index, int)
+            or index < 1
+            or index > MAX_PRESENTATION_SLIDE_JOBS
+        ):
             raise ValueError("each slide index must be a 1-based integer")
         if index in seen_indexes:
             raise ValueError(f"duplicate slide index: {index}")
@@ -2446,7 +3259,9 @@ def _prepare_slide_jobs(args: Dict[str, Any], project_dir: Path) -> Dict[str, An
     }
 
 
-def _positive_int_arg(args: Dict[str, Any], key: str, default: int, maximum: int) -> int:
+def _positive_int_arg(
+    args: Dict[str, Any], key: str, default: int, maximum: int
+) -> int:
     value = args.get(key)
     if isinstance(value, int):
         if 1 <= value <= maximum:
@@ -2455,7 +3270,9 @@ def _positive_int_arg(args: Dict[str, Any], key: str, default: int, maximum: int
     return default
 
 
-def handle_sim_presentation_generate_slide_images(args: Dict[str, Any], **_kw: Any) -> str:
+def handle_sim_presentation_generate_slide_images(
+    args: Dict[str, Any], **_kw: Any
+) -> str:
     try:
         skill_root = _resolve_codex_ppt_skill_root()
         python_exe = _resolve_codex_ppt_python(skill_root)
@@ -2465,7 +3282,9 @@ def handle_sim_presentation_generate_slide_images(args: Dict[str, Any], **_kw: A
 
         size = str(args.get("size") or DEFAULT_PPT_IMAGE_SIZE)
         quality = str(args.get("quality") or DEFAULT_PPT_IMAGE_QUALITY)
-        concurrency = _positive_int_arg(args, "concurrency", DEFAULT_PPT_IMAGE_CONCURRENCY, 25)
+        concurrency = _positive_int_arg(
+            args, "concurrency", DEFAULT_PPT_IMAGE_CONCURRENCY, 25
+        )
         max_attempts = _positive_int_arg(
             args,
             "maxAttempts",
@@ -2522,27 +3341,25 @@ def handle_sim_presentation_generate_slide_images(args: Dict[str, Any], **_kw: A
                 stderr=_clip_command_output(result.stderr),
             )
 
-        return _json(
-            {
-                "success": True,
-                "projectDir": str(project_dir),
-                "jobsPath": str(prepared["jobsPath"]),
-                "originImageDir": str(prepared["originImageDir"]),
-                "slides": prepared["slidePaths"],
-                "slideCount": len(prepared["slidePaths"]),
-                "size": size,
-                "quality": quality,
-                "concurrency": concurrency,
-                "backend": backend,
-                "stdout": _clip_command_output(result.stdout, 2000),
-                "stderr": _clip_command_output(result.stderr, 4000),
-                "traceId": args.get("traceId") or None,
-                "nextStep": (
-                    "Call sim_presentation_assemble_deck with projectDir, then call "
-                    "sim_presentation_artifact_upload with the returned pptxPath and coverImagePath."
-                ),
-            }
-        )
+        return _json({
+            "success": True,
+            "projectDir": str(project_dir),
+            "jobsPath": str(prepared["jobsPath"]),
+            "originImageDir": str(prepared["originImageDir"]),
+            "slides": prepared["slidePaths"],
+            "slideCount": len(prepared["slidePaths"]),
+            "size": size,
+            "quality": quality,
+            "concurrency": concurrency,
+            "backend": backend,
+            "stdout": _clip_command_output(result.stdout, 2000),
+            "stderr": _clip_command_output(result.stderr, 4000),
+            "traceId": args.get("traceId") or None,
+            "nextStep": (
+                "Call sim_presentation_assemble_deck with projectDir, then call "
+                "sim_presentation_artifact_upload with the returned pptxPath and coverImagePath."
+            ),
+        })
     except Exception as exc:
         return _error(
             f"Invalid SIM presentation image generation request: {exc}",
@@ -2620,29 +3437,27 @@ def handle_sim_presentation_assemble_deck(args: Dict[str, Any], **_kw: Any) -> s
             "baseUrl": DEFAULT_PPT_IMAGE_BASE_URL,
             "model": DEFAULT_PPT_IMAGE_MODEL,
         }
-        return _json(
-            {
-                "success": True,
-                "projectDir": str(project_dir),
-                "pptxPath": str(pptx_path),
-                "coverImagePath": str(cover_path) if cover_path.is_file() else None,
-                "outlinePath": str(project_dir / "outline.md")
-                if (project_dir / "outline.md").is_file()
-                else None,
-                "speechPath": str(project_dir / "speech.md")
-                if (project_dir / "speech.md").is_file()
-                else None,
-                "aspectRatio": aspect_ratio,
-                "backend": backend,
-                "stdout": _clip_command_output(result.stdout, 2000),
-                "stderr": _clip_command_output(result.stderr, 4000),
-                "traceId": args.get("traceId") or None,
-                "nextStep": (
-                    "Call sim_presentation_artifact_upload with projectDir, pptxPath, "
-                    "coverImagePath, slideCount, selectedStyle, and image backend fields."
-                ),
-            }
-        )
+        return _json({
+            "success": True,
+            "projectDir": str(project_dir),
+            "pptxPath": str(pptx_path),
+            "coverImagePath": str(cover_path) if cover_path.is_file() else None,
+            "outlinePath": str(project_dir / "outline.md")
+            if (project_dir / "outline.md").is_file()
+            else None,
+            "speechPath": str(project_dir / "speech.md")
+            if (project_dir / "speech.md").is_file()
+            else None,
+            "aspectRatio": aspect_ratio,
+            "backend": backend,
+            "stdout": _clip_command_output(result.stdout, 2000),
+            "stderr": _clip_command_output(result.stderr, 4000),
+            "traceId": args.get("traceId") or None,
+            "nextStep": (
+                "Call sim_presentation_artifact_upload with projectDir, pptxPath, "
+                "coverImagePath, slideCount, selectedStyle, and image backend fields."
+            ),
+        })
     except Exception as exc:
         return _error(
             f"Invalid SIM presentation assembly request: {exc}",
@@ -3089,17 +3904,117 @@ def handle_sim_presentation_artifact_upload(args: Dict[str, Any], **_kw: Any) ->
     )
 
 
+def handle_sim_presentation_editable_source_prepare(
+    args: Dict[str, Any], **_kw: Any
+) -> str:
+    """Downloads the original SIM artifact into the isolated editable-PPT cache."""
+    source_url = str(args.get("sourceUrl") or "").strip()
+    parsed = urllib.parse.urlparse(source_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return _error(
+            "sourceUrl must be an absolute HTTP(S) URL",
+            errorCode="SIM_PRESENTATION_EDITABLE_SOURCE_URL_INVALID",
+        )
+
+    trace_id = _sanitize_path_component(str(args.get("traceId") or ""), "source")
+    requested_name = _sanitize_path_component(
+        str(args.get("fileName") or ""), "original.pptx"
+    )
+    if not requested_name.lower().endswith((".ppt", ".pptx")):
+        requested_name = f"{requested_name}.pptx"
+    target_dir = (
+        _sim_editable_presentation_cache_dir() / trace_id / uuid.uuid4().hex[:8]
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / requested_name
+
+    try:
+        headers = {"User-Agent": "Hermes-SIM-EditablePPT/1.0"}
+        service_token = str(os.getenv("SIM_SERVICE_TOKEN") or "").strip()
+        if service_token:
+            headers["Authorization"] = f"Bearer {service_token}"
+        request = urllib.request.Request(source_url, headers=headers)
+        with urllib.request.urlopen(request, timeout=120) as response:
+            content_type = str(response.headers.get("Content-Type") or "")
+            content_length = response.headers.get("Content-Length")
+            if content_length and int(content_length) > 200 * 1024 * 1024:
+                raise ValueError(
+                    "Source PPTX exceeds the 200 MB editable conversion limit"
+                )
+            data = response.read(200 * 1024 * 1024 + 1)
+        if len(data) > 200 * 1024 * 1024:
+            raise ValueError("Source PPTX exceeds the 200 MB editable conversion limit")
+        if not data.startswith(b"PK"):
+            raise ValueError("Source download is not a valid PPTX package")
+        target_path.write_bytes(data)
+        return _json({
+            "success": True,
+            "answer": "Editable PPT source prepared",
+            "inputPath": str(target_path),
+            "sizeBytes": len(data),
+            "contentType": content_type,
+        })
+    except (OSError, urllib.error.URLError, urllib.error.HTTPError, ValueError) as exc:
+        try:
+            target_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return _error(
+            f"Failed to prepare editable PPT source: {exc}",
+            errorCode="SIM_PRESENTATION_EDITABLE_SOURCE_PREPARE_FAILED",
+        )
+
+
 def handle_sim_presentation_editable_runtime(args: Dict[str, Any], **_kw: Any) -> str:
     operation = str(args.get("operation") or "").strip()
     if not operation:
         return _error(
             "Editable PPT runtime operation is required",
             errorCode="SIM_PRESENTATION_EDITABLE_OPERATION_REQUIRED",
+            retryable=False,
+        )
+    if has_worker_execution_context(_kw.get("parent_agent")):
+        fail_worker_execution(
+            _kw.get("parent_agent"),
+            "NESTED_PARENT_OPERATION",
+            "Page-scoped workers cannot invoke the parent editable-PPT runtime",
+        )
+        return _error(
+            "Page-scoped workers cannot invoke the parent editable-PPT runtime",
+            errorCode="NESTED_PARENT_OPERATION",
+            retryable=False,
         )
 
-    timeout = int(args.get("timeoutSeconds") or DEFAULT_EDITABLE_PPT_COMMAND_TIMEOUT_SECONDS)
-
     try:
+        timeout_raw = args.get("timeoutSeconds")
+        if timeout_raw is not None and not isinstance(timeout_raw, int):
+            raise ValueError("timeoutSeconds must be an integer")
+        timeout = timeout_raw or DEFAULT_EDITABLE_PPT_COMMAND_TIMEOUT_SECONDS
+        if operation == "page_prompt":
+            if _kw.get("parent_agent") is None:
+                raise ValueError(
+                    "page_prompt requires an agent runtime with internal delegation support"
+                )
+            prepared = _prepare_editable_page_worker(args, timeout=timeout)
+            context = _claim_editable_page_execution(prepared)
+            return _json(
+                _delegate_editable_page_worker(
+                    prepared,
+                    context,
+                    parent_agent=_kw.get("parent_agent"),
+                )
+            )
+        if operation == "start_pages":
+            return _json(
+                _start_editable_pages(
+                    args,
+                    parent_agent=_kw.get("parent_agent"),
+                    timeout=timeout,
+                )
+            )
+        if operation == "join":
+            return _json(_join_editable_pages(args))
+
         command: List[str]
         prepared_run_dir: Path | None = None
         if operation == "doctor":
@@ -3128,11 +4043,17 @@ def handle_sim_presentation_editable_runtime(args: Dict[str, Any], **_kw: Any) -
             prepared_run_dir = _resolve_editable_prepare_job_dir(args)
             command = ["prepare", "--job-dir", str(prepared_run_dir)]
             if args.get("outRoot"):
-                command.extend(["--out-root", str(Path(str(args["outRoot"])).expanduser())])
+                command.extend([
+                    "--out-root",
+                    str(Path(str(args["outRoot"])).expanduser()),
+                ])
             if isinstance(args.get("dpi"), int):
                 command.extend(["--dpi", str(args["dpi"])])
             if isinstance(args.get("maxConcurrentPages"), int):
-                command.extend(["--max-concurrent-pages", str(args["maxConcurrentPages"])])
+                command.extend([
+                    "--max-concurrent-pages",
+                    str(args["maxConcurrentPages"]),
+                ])
             if args.get("noTextHints") is True:
                 command.append("--no-text-hints")
             command.extend(resolved_inputs)
@@ -3148,58 +4069,20 @@ def handle_sim_presentation_editable_runtime(args: Dict[str, Any], **_kw: Any) -
                     command.extend(["--timeout", str(args["timeoutSeconds"])])
                 if args.get("noOverlay") is True:
                     command.append("--no-overlay")
-        elif operation == "dispatch":
+        elif operation == "reconcile":
             run_dir = str(args.get("runDir") or "").strip()
-            page_id = str(args.get("pageId") or "").strip()
-            agent_id = str(args.get("agentId") or "").strip()
-            prompt_file = str(args.get("promptFile") or "").strip()
-            if not run_dir or not page_id or not agent_id or not prompt_file:
-                raise ValueError("dispatch requires runDir, pageId, agentId, and promptFile")
+            if not run_dir:
+                raise ValueError("reconcile requires runDir")
             command = [
                 "run",
-                "dispatch",
+                "execution",
+                "reconcile",
                 str(Path(run_dir).expanduser()),
-                "--page",
-                page_id,
-                "--agent-id",
-                agent_id,
-                "--prompt-file",
-                str(Path(prompt_file).expanduser()),
+                "--heartbeat-timeout",
+                str(args.get("heartbeatTimeoutSeconds") or 900),
             ]
-            nickname = str(args.get("agentNickname") or "").strip()
-            if nickname:
-                command.extend(["--agent-nickname", nickname])
-            if args.get("local") is True:
-                command.append("--local")
-        elif operation == "record":
-            run_dir = str(args.get("runDir") or "").strip()
-            page_id = str(args.get("pageId") or "").strip()
-            agent_id = str(args.get("agentId") or "").strip()
-            if not run_dir or not page_id or not agent_id:
-                raise ValueError("record requires runDir, pageId, and agentId")
-            command = [
-                "run",
-                "record",
-                str(Path(run_dir).expanduser()),
-                "--page",
-                page_id,
-                "--agent-id",
-                agent_id,
-            ]
-            page_result = str(args.get("pageResult") or "").strip()
-            if page_result:
-                command.extend(["--page-result", str(Path(page_result).expanduser())])
-        elif operation == "reset":
-            run_dir = str(args.get("runDir") or "").strip()
-            page_id = str(args.get("pageId") or "").strip()
-            if not run_dir or not page_id:
-                raise ValueError("reset requires runDir and pageId")
-            command = ["run", "reset", str(Path(run_dir).expanduser()), "--page", page_id]
-            agent_id = str(args.get("agentId") or "").strip()
-            if agent_id:
-                command.extend(["--agent-id", agent_id])
-            if args.get("confirmLost") is True:
-                command.append("--confirm-lost")
+            if args.get("confirmLegacyLost") is True:
+                command.append("--confirm-legacy-lost")
         else:
             raise ValueError(f"Unsupported editable PPT runtime operation: {operation}")
 
@@ -3222,11 +4105,41 @@ def handle_sim_presentation_editable_runtime(args: Dict[str, Any], **_kw: Any) -
         if result.returncode != 0:
             response["errorCode"] = "SIM_PRESENTATION_EDITABLE_RUNTIME_FAILED"
             return _json(response)
+        _add_editable_runtime_next_action(
+            response,
+            operation=operation,
+            parsed_output=parsed_output,
+        )
         return _json(response)
-    except Exception as exc:
+    except EditableRuntimeError as exc:
+        return _error(
+            exc.detail,
+            errorCode=exc.code,
+            retryable=exc.retryable,
+        )
+    except ValueError as exc:
         return _error(
             f"Invalid editable PPT runtime request: {exc}",
             errorCode="SIM_PRESENTATION_EDITABLE_RUNTIME_INVALID",
+            retryable=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return _error(
+            f"Editable PPT runtime command timed out after {exc.timeout} seconds",
+            errorCode="SIM_PRESENTATION_EDITABLE_RUNTIME_TIMEOUT",
+            retryable=True,
+        )
+    except OSError as exc:
+        return _error(
+            f"Editable PPT runtime I/O failed: {exc}",
+            errorCode="SIM_PRESENTATION_EDITABLE_RUNTIME_FAILED",
+            retryable=True,
+        )
+    except Exception as exc:
+        return _error(
+            f"Editable PPT runtime failed: {exc}",
+            errorCode="SIM_PRESENTATION_EDITABLE_RUNTIME_FAILED",
+            retryable=True,
         )
 
 

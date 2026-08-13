@@ -77,22 +77,10 @@ def page_worker_template() -> str:
 
 
 def build_prompt(run_dir: Path, page: dict, page_dir: Path) -> str:
-    request = read_json(page_dir / "page_request.json")
-    page_id = page.get("page_id")
-    source_image = request.get("source_image") or str(page_dir / "source.png")
-    replacements = {
-        "{{RUN_DIR}}": str(run_dir),
-        "{{PAGE_ID}}": str(page_id),
-        "{{PAGE_DIR}}": str(page_dir),
-        "{{SOURCE_IMAGE}}": str(source_image),
-        "{{SKILL_ROOT}}": str(SKILL_ROOT),
-    }
     prompt = page_worker_template()
-    for placeholder, value in replacements.items():
-        prompt = prompt.replace(placeholder, value)
-    missing = [p for p in replacements if p in prompt]
-    if missing:
-        raise SystemExit(f"Unfilled placeholders in worker prompt: {missing}")
+    if "{{" in prompt or "}}" in prompt:
+        raise SystemExit("Worker prompt must not contain runtime path placeholders")
+    read_json(page_dir / "page_request.json")
     return prompt
 
 

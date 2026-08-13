@@ -7,6 +7,7 @@ from deck_run_state import (
     load_jobs,
     now_iso,
     page_dir_for,
+    page_jobs_lock,
     rel_to_run,
     run_dir_from_target,
     save_jobs,
@@ -42,34 +43,39 @@ def main():
     args = parser.parse_args()
 
     run_dir = run_dir_from_target(args.run)
-    jobs = load_jobs(run_dir)
-    page = find_page(jobs, args.page)
-    page_dir = page_dir_for(run_dir, page)
-    prompt_path = resolve_prompt_path(run_dir, page_dir, args.prompt_file)
-    if not prompt_path.exists():
-        raise SystemExit(f"Prompt file does not exist: {prompt_path}")
+    with page_jobs_lock(run_dir):
+        jobs = load_jobs(run_dir)
+        page = find_page(jobs, args.page)
+        page_dir = page_dir_for(run_dir, page)
+        prompt_path = resolve_prompt_path(run_dir, page_dir, args.prompt_file)
+        if not prompt_path.exists():
+            raise SystemExit(f"Prompt file does not exist: {prompt_path}")
 
-    if page.get("status") != "pending":
-        raise SystemExit(f"{page['page_id']} must be pending before dispatch; got {page.get('status')}")
-    if args.local and len(jobs.get("pages", [])) != 1:
-        raise SystemExit("--local dispatch is only allowed when the run has exactly one page")
+        if page.get("status") != "pending":
+            raise SystemExit(
+                f"{page['page_id']} must be pending before dispatch; got {page.get('status')}"
+            )
+        if args.local and len(jobs.get("pages", [])) != 1:
+            raise SystemExit(
+                "--local dispatch is only allowed when the run has exactly one page"
+            )
 
-    page_request = (run_dir / page["page_request"]).resolve()
-    if not page_request.exists():
-        raise SystemExit(f"Missing page_request.json: {page_request}")
+        page_request = (run_dir / page["page_request"]).resolve()
+        if not page_request.exists():
+            raise SystemExit(f"Missing page_request.json: {page_request}")
 
-    page["dispatch"] = {
-        "agent_id": args.agent_id,
-        "agent_nickname": args.agent_nickname,
-        "prompt": rel_to_run(run_dir, prompt_path),
-        "prompt_sha256": sha256_file(prompt_path),
-        "page_request_sha256": sha256_file(page_request),
-        "dispatched_at": now_iso(),
-        "execution_mode": "local" if args.local else "worker",
-    }
-    page["status"] = "dispatched"
-    update_jobs_run_status(jobs)
-    save_jobs(run_dir, jobs)
+        page["dispatch"] = {
+            "agent_id": args.agent_id,
+            "agent_nickname": args.agent_nickname,
+            "prompt": rel_to_run(run_dir, prompt_path),
+            "prompt_sha256": sha256_file(prompt_path),
+            "page_request_sha256": sha256_file(page_request),
+            "dispatched_at": now_iso(),
+            "execution_mode": "local" if args.local else "worker",
+        }
+        page["status"] = "dispatched"
+        update_jobs_run_status(jobs)
+        save_jobs(run_dir, jobs)
     if jobs.get("run_status") == "pages_dispatched":
         set_run_status(run_dir, "pages_dispatched", "all pages dispatched")
     print(f"{page['page_id']} -> dispatched")

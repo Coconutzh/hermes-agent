@@ -1061,6 +1061,7 @@ async def vision_analyze_tool(
             "success": False,
             "error": error_msg,
             "analysis": analysis,
+            "retryable": _is_retryable_download_error(e),
         }
         
         debug_call_data["error"] = error_msg

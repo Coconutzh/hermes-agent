@@ -11,6 +11,7 @@ from deck_run_state import (
     load_jobs,
     now_iso,
     page_dir_for,
+    page_jobs_lock,
     read_json,
     rel_to_run,
     run_dir_from_target,
@@ -57,6 +58,30 @@ def validate_page_contract(paths):
         )
 
 
+def record_mode_for(page, agent_id):
+    if page.get("status") == "dispatched":
+        dispatch = page.get("dispatch") or {}
+        if dispatch.get("agent_id") != agent_id:
+            raise SystemExit(
+                f"Agent id mismatch for {page['page_id']}: "
+                f"dispatch={dispatch.get('agent_id')} result={agent_id}"
+            )
+        execution_mode = dispatch.get("execution_mode") or "worker"
+        return "local-main-agent" if execution_mode == "local" else "dispatched-worker"
+    if page.get("status") == "recorded":
+        previous = page.get("result") or {}
+        if previous.get("agent_id") != agent_id:
+            raise SystemExit(
+                f"Agent id mismatch for recorded {page['page_id']}: "
+                f"previous={previous.get('agent_id')} result={agent_id}"
+            )
+        return previous.get("record_mode") or "refresh-recorded-page"
+    raise SystemExit(
+        f"{page['page_id']} must be dispatched before result recording; "
+        f"got {page.get('status')}"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Record and verify a page reconstruction result.")
     parser.add_argument("run", help="Run directory or deck_manifest.json")
@@ -66,25 +91,10 @@ def main():
     args = parser.parse_args()
 
     run_dir = run_dir_from_target(args.run)
-    jobs = load_jobs(run_dir)
-    page = find_page(jobs, args.page)
-    if page.get("status") == "dispatched":
-        dispatch = page.get("dispatch") or {}
-        if dispatch.get("agent_id") != args.agent_id:
-            raise SystemExit(
-                f"Agent id mismatch for {page['page_id']}: dispatch={dispatch.get('agent_id')} result={args.agent_id}"
-            )
-        execution_mode = dispatch.get("execution_mode") or "worker"
-        record_mode = "local-main-agent" if execution_mode == "local" else "dispatched-worker"
-    elif page.get("status") == "recorded":
-        previous = page.get("result") or {}
-        if previous.get("agent_id") != args.agent_id:
-            raise SystemExit(
-                f"Agent id mismatch for recorded {page['page_id']}: previous={previous.get('agent_id')} result={args.agent_id}"
-            )
-        record_mode = previous.get("record_mode") or "refresh-recorded-page"
-    else:
-        raise SystemExit(f"{page['page_id']} must be dispatched before result recording; got {page.get('status')}")
+    with page_jobs_lock(run_dir):
+        jobs = load_jobs(run_dir)
+        page = find_page(jobs, args.page)
+        record_mode = record_mode_for(page, args.agent_id)
 
     page_dir = page_dir_for(run_dir, page)
     page_result_path = inside_or_missing(page_dir, args.page_result)
@@ -103,17 +113,21 @@ def main():
     paths = {key: output_path(page_dir, result, key, default) for key, default in REQUIRED_OUTPUTS.items()}
     validate_page_contract(paths)
     hashes = {key: sha256_file(path) for key, path in paths.items()}
-    page["result"] = {
-        "agent_id": args.agent_id,
-        "record_mode": record_mode,
-        "recorded_at": now_iso(),
-        "outputs": {key: rel_to_run(run_dir, path) for key, path in paths.items()},
-        "hashes": hashes,
-        "validation_passed": validation_passed,
-    }
-    page["status"] = "recorded"
-    update_jobs_run_status(jobs)
-    save_jobs(run_dir, jobs)
+    with page_jobs_lock(run_dir):
+        jobs = load_jobs(run_dir)
+        page = find_page(jobs, args.page)
+        record_mode = record_mode_for(page, args.agent_id)
+        page["result"] = {
+            "agent_id": args.agent_id,
+            "record_mode": record_mode,
+            "recorded_at": now_iso(),
+            "outputs": {key: rel_to_run(run_dir, path) for key, path in paths.items()},
+            "hashes": hashes,
+            "validation_passed": validation_passed,
+        }
+        page["status"] = "recorded"
+        update_jobs_run_status(jobs)
+        save_jobs(run_dir, jobs)
     if jobs.get("run_status") == "pages_recorded":
         set_run_status(run_dir, "pages_recorded", "all pages recorded")
     print(json.dumps({"page_id": page["page_id"], "status": "recorded", "validation_passed": validation_passed}, ensure_ascii=False))

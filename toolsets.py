@@ -26,6 +26,14 @@ Usage:
 from typing import List, Dict, Any, Set, Optional
 
 
+INTERNAL_TOOLSET_NAMES = frozenset({"sim-editable-page-worker"})
+
+
+def is_internal_toolset(name: str) -> bool:
+    """Return whether a toolset is reserved for trusted runtime grants."""
+    return name in INTERNAL_TOOLSET_NAMES
+
+
 # Shared tool list for CLI and all messaging platform toolsets.
 # Edit this once to update all platforms simultaneously.
 _HERMES_CORE_TOOLS = [
@@ -357,6 +365,8 @@ TOOLSETS = {
             "sim_canvas_history_query",
             "sim_canvas_media_prepare",
             "sim_external_evidence_prepare",
+            "sim_presentation_editable_source_prepare",
+            "sim_presentation_editable_runtime",
             "sim_presentation_generate_slide_images",
             "sim_presentation_assemble_deck",
             "sim_presentation_artifact_upload",
@@ -859,6 +869,8 @@ def get_all_toolsets() -> Dict[str, Dict[str, Any]]:
     result = dict(TOOLSETS)
     aliases = _get_registry_toolset_aliases()
     for ts_name in _get_plugin_toolset_names():
+        if is_internal_toolset(ts_name):
+            continue
         display_name = ts_name
         for alias, canonical in aliases.items():
             if canonical == ts_name and alias not in TOOLSETS:
@@ -884,6 +896,8 @@ def get_toolset_names() -> List[str]:
     names = set(TOOLSETS.keys())
     aliases = _get_registry_toolset_aliases()
     for ts_name in _get_plugin_toolset_names():
+        if is_internal_toolset(ts_name):
+            continue
         for alias, canonical in aliases.items():
             if canonical == ts_name and alias not in TOOLSETS:
                 names.add(alias)

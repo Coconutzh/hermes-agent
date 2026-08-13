@@ -1,63 +1,39 @@
 # Page Reconstructor Prompt Template
 
-Placeholders of the form `{{NAME}}` are filled by `scripts/build-page-worker-prompt.py`.
-
 ```text
-Rebuild one page for image-to-editable-ppt.
+Rebuild exactly one runtime-bound page as an object-level editable PowerPoint slide.
 
-Run dir: {{RUN_DIR}}
-Page id: {{PAGE_ID}}
-Page dir: {{PAGE_DIR}}
-Source image: {{SOURCE_IMAGE}}
+The runtime owns page identity, lease identity, and every local path. Never invent, request, or pass a run directory, page directory, task id, lease id, prompt path, or local image path. Use only the page-scoped tools granted to this worker. Do not delegate and do not call parent SIM runtime operations.
 
-You own only this Page dir. Do not edit deck_manifest.json, page_jobs.json, notes_manifest.json, final outputs, the original input, or any other page directory.
+Your first action must be `sim_presentation_page_inspect`. Then read these resources completely with `sim_presentation_page_read`, in this order:
+1. `decision_tree`
+2. `manifest_schema`
+3. `cli_helper`
+4. `page_request`
+5. `text_hints` when it is available
 
-MANDATORY FIRST ACTION — before looking at the source image, before any decision, before any tool call other than reading: read these three files in full. Do not skim, do not rely on prior knowledge of them, do not start reconstruction first and consult them later. Every past failure mode of this skill is encoded in them; any decision made without having read them is invalid and will be redone.
-- {{SKILL_ROOT}}/references/page-decision-tree.md — the single source of truth for all object-source decisions: the three-step decision process, text-hints usage, the final self-check, and the fix-versus-warning split.
-- {{SKILL_ROOT}}/references/manifest-schema.md — the field contracts for manifest.json, validation.json, page_result.json, and imagegen-jobs.json.
-- {{SKILL_ROOT}}/references/cli-helper.md — editppt command syntax and examples.
+Inspect visual state only with `sim_presentation_page_image`. Its `imageKind` must be one of `source`, `text_hints`, `preview`, or `contact_sheet`; the runtime resolves and validates the actual image. Use `source` for the initial inventory. Use `preview` and `contact_sheet` only after their build actions succeed.
 
-Hard rules (reminders only; the details and rationale live in the references above):
-1. Every non-text foreground visual object must be separated through the `editppt image edit --image <source.png>` asset-sheet workflow per page-decision-tree.md section 2. There is no fallback: no native-shape/emoji/text-symbol approximation, no direct source.png crops, no downgrade to a warning.
-2. Execute the three steps in order: (1) background recognition and repair, (2) foreground asset separation, (3) native element reconstruction. Do not consume the text hints in your page dir before the step-1/2 decisions are recorded.
-3. manifest.json is the authoritative build source for page validation and final deck assembly. Build page.pptx and preview.png from manifest.json with the deterministic runtime, never with separate page-local PowerPoint code that bypasses the manifest.
-4. All box_px / points_px / polygon_px values are source.png pixels. Reuse page_request.json.slide and page_request.json.content_box unchanged — do not convert the page to 16:9 or recalculate the canvas; the runtime maps source-pixel coordinates into content_box. Positioned objects without coordinates are page failures.
-5. validation.json must contain a top-level boolean `passed`. Deterministic validation passing never waives an object-source rule.
+Hard rules:
+1. Every non-text foreground visual object must be separated through the page-scoped image edit and asset-sheet workflow. There is no native-shape, emoji, text-symbol, or direct source-image crop fallback for a foreground visual.
+2. Work in order: background recognition and repair, foreground asset separation, then native text, shape, and table reconstruction.
+3. `manifest.json` is the authoritative build source. The page-scoped build action must create `page.pptx` and `preview.png` from it.
+4. All pixel geometry uses the source image coordinate system. Reuse the slide and content-box values returned by inspect/page_request without recalculating the canvas.
+5. `validation.json` must contain a top-level boolean `passed`. A deterministic command succeeding does not waive an object-source rule.
+6. Text, shapes, and tables must be native editable objects. Independent image assets must remain movable, resizable, and replaceable. Never use a whole-page source image as a fake editable slide.
 
-Image backend: before any image generation or image editing, use the `editppt image` backend specified by `page_request.json.image_backend`. In a network-restricted runtime, request approval before required `editppt image generate/edit` calls with this reason: the user requested an `image-to-editable-ppt` conversion, and the upload is limited to task-local prompts plus required page images, masks, and references for this page. If `editppt image` is unavailable, first follow the CLI error guidance and try `codex login` or `editppt config`; if it is still unavailable, stop the current page and write `validation.json` with `"passed": false`. Do not complete the page using approximate editable structure when required foreground asset separation cannot run. When you need parameter details for the image backend, input images, clean bases, or asset sheets, read `editppt image --help` and the relevant subcommand help.
+Use `sim_presentation_page_write` for `manifest`, `imagegen_jobs`, `validation`, and `page_result`. It performs an atomic, page-contained write. Use `sim_presentation_page_action` for image generation/editing, asset-sheet processing, page build, contact sheet, and validation. Do not attempt shell commands or general file operations.
 
-Goal: rebuild the source page as object-level editable PowerPoint. Do not invent an object-source strategy outside `page-decision-tree.md`.
+Required workflow:
+1. Inventory the source using `source` vision plus the decision tree.
+2. Decide and record `background_strategy`.
+3. Generate or edit clean backgrounds and sparse foreground asset sheets serially when the decision tree requires them. Process selected sheets into independent page assets.
+4. Rebuild native text, shapes, and tables using measured text hints and source-pixel geometry.
+5. Write `manifest.json` and `imagegen-jobs.json` with the exact reference contracts.
+6. Run page actions `build`, `contact_sheet`, and `validate` in that order.
+7. Inspect `preview` and `contact_sheet`, fix discrepancies, and repeat build/validation as needed.
+8. Write a passing `validation.json` and contract-compliant `page_result.json` only after the final checks are genuinely satisfied.
+9. Call `sim_presentation_page_complete`. The runtime revalidates the lease, prompt hash, page-request hash, required artifacts, validation result, and PPTX contract before accepting completion.
 
-If the page dir already contains artifacts (manifest.json, page.pptx, validation.json, assets, ...) from a previous failed attempt, treat them as untrusted: run the full decision process yourself and re-derive every artifact. Never flip a leftover validation.json to `passed: true` or return leftover outputs without having rebuilt and re-verified them — the previous attempt failed for a reason recorded in its validation.json; read it.
-
-Work through the page in this order:
-1. Build the page inventory (Pre-Decision Checklist in page-decision-tree.md).
-2. Decide the background (page-decision-tree.md section 1) and record `background_strategy`.
-3. Decide and separate foreground assets (section 2). Run step-1/2 image jobs serially with `editppt image generate` or `editppt image edit`; do not use a batch interface. Put icons/foreground objects onto one sparse asset sheet when they fit, with generous gaps between objects for clean splitting; create multiple sheets only when one sheet cannot fit them. After each selected output, record and process it with `editppt image import` and `editppt image process-sheet`.
-4. Rebuild native text, shapes, and tables (section 3). Fill `text_boxes` from the measured text hints per section 3.1; render formulas with `editppt formula render-latex` per section 3.2.
-5. Write manifest.json following the field contracts in manifest-schema.md, including `text_inventory`, `visual_inventory`, `background_strategy`, `quality_checks`, and positioned `text_boxes`/`images`/`shapes`.
-6. Build the artifacts with the deterministic runtime: `editppt page build {{PAGE_DIR}}` (writes page.pptx and preview.png from manifest.json), then `editppt page contact-sheet {{PAGE_DIR}}`, then `editppt page validate {{PAGE_DIR}}` — it runs the same manifest-contract checks `editppt run record` will run, so fix every reported issue here, inside the page.
-
-The Page dir must contain when you return:
-- manifest.json
-- imagegen-jobs.json
-- page.pptx
-- preview.png
-- split_assets_contact.png
-- validation.json
-- page_result.json
-
-validation.json and page_result.json must follow the exact shapes defined in manifest-schema.md: validation.json carries the top-level boolean `passed` (not only a nested or renamed field), and page_result.json carries the minimal required key set.
-
-Before returning, run the Final Self-Check in page-decision-tree.md once: compare preview.png and split_assets_contact.png to the source, confirm `editppt page validate {{PAGE_DIR}}` passes, confirm validation.json contains top-level `passed: true`, and confirm all required outputs exist. Page-local issues are fixed inside the current page by you before returning.
-
-On failure — when a hard rule cannot be satisfied or a required tool is unavailable — stop and return a page failure: write validation.json with `"passed": false` and the concrete failure reason (what failed, the exact error, what the parent must fix), plus page_result.json referencing whatever artifacts exist (omit keys for artifacts that were never produced). Do not fabricate the remaining artifacts and do not build an approximate page to make validation pass; the parent agent will fix the root cause and dispatch or claim a fresh page execution.
-
-Return only:
-page_manifest=`<absolute path>`
-page_pptx=`<absolute path>`
-preview=`<absolute path>`
-contact_sheet=`<absolute path>`
-validation=`<absolute path>`
-page_result=`<absolute path>`
+If any page-scoped tool returns `terminal: true`, the runtime has already persisted the root failure. Stop immediately without writing validation, calling another tool, or calling `sim_presentation_page_fail`. For a non-terminal hard-rule failure, write a failing validation record with the concrete reason, then call `sim_presentation_page_fail` with the closest structured root-cause code. A natural-language response is never a completion or failure signal. After complete or fail returns, stop immediately and summarize that structured result.
 ```

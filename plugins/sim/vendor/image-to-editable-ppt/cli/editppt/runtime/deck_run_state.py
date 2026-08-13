@@ -1,12 +1,17 @@
 import hashlib
 import json
+import os
+import tempfile
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-ACTIVE_PAGE_STATUSES = {"dispatched"}
+ACTIVE_PAGE_STATUSES = {"starting", "dispatched", "running", "recording"}
 DISPATCHABLE_PAGE_STATUSES = {"pending"}
 DEFAULT_MAX_CONCURRENT_PAGES = 6
+PAGE_JOBS_LOCK_NAME = ".page_jobs.lock"
 
 
 def now_iso():
@@ -25,7 +30,63 @@ def read_json(path, default=None):
 def write_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+@contextmanager
+def page_jobs_lock(run_dir, timeout=15.0):
+    """Serialize page state transitions across processes."""
+    lock_path = Path(run_dir).resolve() / PAGE_JOBS_LOCK_NAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    if lock_path.stat().st_size == 0:
+        handle.write(b"\0")
+        handle.flush()
+    deadline = time.monotonic() + float(timeout)
+    locked = False
+    try:
+        while not locked:
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except (BlockingIOError, OSError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring page state lock: {lock_path}")
+                time.sleep(0.025)
+        yield
+    finally:
+        if locked:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
 
 
 def sha256_file(path):
@@ -127,11 +188,11 @@ def rel_to_run(run_dir, value):
 
 
 def resolve_inside(base_dir, value):
-    base = Path(base_dir).resolve()
+    base = Path(base_dir).resolve(strict=True)
     path = Path(value)
     if not path.is_absolute():
         path = base / path
-    path = path.resolve()
+    path = path.resolve(strict=False)
     try:
         path.relative_to(base)
     except ValueError as exc:
@@ -197,7 +258,13 @@ def safe_agent_label(agent_id, nickname=None):
 
 
 def page_dir_for(run_dir, page):
-    return resolve_run_path(run_dir, page["page_dir"])
+    run_root = Path(run_dir).resolve(strict=True)
+    page_dir = resolve_run_path(run_root, page["page_dir"])
+    try:
+        page_dir.relative_to(run_root)
+    except ValueError as exc:
+        raise ValueError(f"Page directory escaped the editable run: {page_dir}") from exc
+    return page_dir
 
 
 def ensure_file(path, label):

@@ -232,6 +232,7 @@ class ToolCallGuardrailController:
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         self._same_tool_failure_counts: dict[str, int] = {}
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
+        self._non_retryable_failures: set[ToolCallSignature] = set()
         self._halt_decision: ToolGuardrailDecision | None = None
 
     @property
@@ -240,6 +241,21 @@ class ToolCallGuardrailController:
 
     def before_call(self, tool_name: str, args: Mapping[str, Any] | None) -> ToolGuardrailDecision:
         signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
+        if signature in self._non_retryable_failures:
+            decision = ToolGuardrailDecision(
+                action="block",
+                code="non_retryable_failure_block",
+                message=(
+                    f"Blocked {tool_name}: the same call already returned a "
+                    "deterministic non-retryable error. Change the arguments or "
+                    "strategy instead of retrying it unchanged."
+                ),
+                tool_name=tool_name,
+                count=1,
+                signature=signature,
+            )
+            self._halt_decision = decision
+            return decision
         if not self.config.hard_stop_enabled:
             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
@@ -299,6 +315,8 @@ class ToolCallGuardrailController:
             exact_count = self._exact_failure_counts.get(signature, 0) + 1
             self._exact_failure_counts[signature] = exact_count
             self._no_progress.pop(signature, None)
+            if _is_explicitly_non_retryable(result):
+                self._non_retryable_failures.add(signature)
 
             same_count = self._same_tool_failure_counts.get(tool_name, 0) + 1
             self._same_tool_failure_counts[tool_name] = same_count
@@ -346,6 +364,7 @@ class ToolCallGuardrailController:
 
         self._exact_failure_counts.pop(signature, None)
         self._same_tool_failure_counts.pop(tool_name, None)
+        self._non_retryable_failures.discard(signature)
 
         if not self._is_idempotent(tool_name):
             self._no_progress.pop(signature, None)
@@ -421,6 +440,11 @@ def _tool_failure_recovery_hint(tool_name: str, count: int) -> str:
         "or a different tool that can make progress. If the blocker is external, report "
         "the blocker after one diagnostic attempt instead of repeating the same failing path."
     )
+
+
+def _is_explicitly_non_retryable(result: str | None) -> bool:
+    data = safe_json_loads(result or "")
+    return isinstance(data, dict) and data.get("retryable") is False
 
 
 def _coerce_args(args: Mapping[str, Any] | None) -> Mapping[str, Any]:

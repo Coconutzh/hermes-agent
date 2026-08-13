@@ -92,6 +92,48 @@ def test_default_repeated_identical_failed_call_warns_without_blocking():
     assert controller.halt_decision is None
 
 
+def test_explicit_non_retryable_failure_blocks_identical_second_call_by_default():
+    controller = ToolCallGuardrailController()
+    args = {"operation": "dispatch"}
+    result = json.dumps({
+        "success": False,
+        "error": "dispatch requires runDir and pageId",
+        "retryable": False,
+    })
+
+    assert controller.before_call("sim_presentation_editable_runtime", args).action == "allow"
+    first = controller.after_call(
+        "sim_presentation_editable_runtime", args, result, failed=True
+    )
+    blocked = controller.before_call("sim_presentation_editable_runtime", args)
+
+    assert first.action == "allow"
+    assert blocked.action == "block"
+    assert blocked.code == "non_retryable_failure_block"
+    assert blocked.count == 1
+    assert controller.halt_decision == blocked
+
+
+def test_explicit_non_retryable_failure_allows_changed_arguments():
+    controller = ToolCallGuardrailController()
+    invalid_args = {"operation": "dispatch"}
+    result = json.dumps({
+        "success": False,
+        "error": "dispatch requires runDir and pageId",
+        "retryable": False,
+    })
+    controller.after_call(
+        "sim_presentation_editable_runtime", invalid_args, result, failed=True
+    )
+
+    changed = controller.before_call(
+        "sim_presentation_editable_runtime",
+        {"operation": "next", "runDir": "/tmp/run"},
+    )
+
+    assert changed.action == "allow"
+
+
 def test_hard_stop_enabled_blocks_repeated_exact_failure_before_next_execution():
     controller = ToolCallGuardrailController(
         ToolCallGuardrailConfig(

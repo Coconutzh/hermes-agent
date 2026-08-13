@@ -589,6 +589,7 @@ class TestTildeExpansion:
         )
         data = json.loads(result)
         assert data["success"] is False
+        assert data["retryable"] is False
 
 
 # ---------------------------------------------------------------------------

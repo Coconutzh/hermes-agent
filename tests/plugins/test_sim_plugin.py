@@ -9,11 +9,14 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import plugins.sim.tools as sim_tools
 from gateway.session_context import clear_session_vars, set_session_vars
 from plugins.sim import register
+from plugins.sim.editable_ppt_worker import WORKER_TOOLSET
 from plugins.sim.tools import (
     SIM_CANVAS_AGENT_RUN_SCHEMA,
     SIM_CANVAS_TASK_PROPOSE_SCHEMA,
+    SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA,
     DEFAULT_PPT_IMAGE_BASE_URL,
     DEFAULT_PPT_IMAGE_MODEL,
     check_sim_requirements,
@@ -26,6 +29,8 @@ from plugins.sim.tools import (
     handle_sim_canvas_task_propose,
     handle_sim_external_evidence_prepare,
     handle_sim_presentation_assemble_deck,
+    handle_sim_presentation_editable_runtime,
+    handle_sim_presentation_editable_source_prepare,
     handle_sim_presentation_generate_slide_images,
     handle_sim_skill_proposal_run,
 )
@@ -46,10 +51,12 @@ class _Response:
     def __exit__(self, _exc_type, _exc, _tb) -> None:
         return None
 
-    def read(self) -> bytes:
+    def read(self, size: int = -1) -> bytes:
         if isinstance(self._payload, bytes):
-            return self._payload
-        return json.dumps(self._payload).encode("utf-8")
+            data = self._payload
+        else:
+            data = json.dumps(self._payload).encode("utf-8")
+        return data if size < 0 else data[:size]
 
 
 def _install_urlopen_capture(monkeypatch):
@@ -103,6 +110,352 @@ def _configure_sim_env(monkeypatch) -> None:
     monkeypatch.setenv("SIM_SERVICE_TOKEN", "service-token")
 
 
+def test_presentation_editable_source_prepare_returns_downloaded_pptx(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _configure_sim_env(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    calls: list[dict[str, Any]] = []
+    pptx_bytes = b"PK\x03\x04editable-ppt-source"
+
+    def _urlopen(request, timeout=0):
+        calls.append({
+            "url": request.full_url,
+            "timeout": timeout,
+            "headers": {key.lower(): value for key, value in request.header_items()},
+        })
+        return _Response(
+            pptx_bytes,
+            headers={
+                "Content-Type": (
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                ),
+                "Content-Length": str(len(pptx_bytes)),
+            },
+        )
+
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+    result = json.loads(
+        handle_sim_presentation_editable_source_prepare({
+            "sourceUrl": (
+                "http://127.0.0.1:3000/api/internal/hermes/"
+                "presentation-artifacts/source?nodeId=ppt-node-1"
+            ),
+            "fileName": "original.pptx",
+            "traceId": "trace-1",
+        })
+    )
+
+    assert result == {
+        "success": True,
+        "answer": "Editable PPT source prepared",
+        "inputPath": result["inputPath"],
+        "sizeBytes": len(pptx_bytes),
+        "contentType": (
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        ),
+    }
+    assert Path(result["inputPath"]).read_bytes() == pptx_bytes
+    assert calls == [
+        {
+            "url": (
+                "http://127.0.0.1:3000/api/internal/hermes/"
+                "presentation-artifacts/source?nodeId=ppt-node-1"
+            ),
+            "timeout": 120,
+            "headers": {
+                "user-agent": "Hermes-SIM-EditablePPT/1.0",
+                "authorization": "Bearer service-token",
+            },
+        }
+    ]
+
+
+def test_presentation_editable_runtime_next_returns_page_prompt_calls(
+    monkeypatch, tmp_path: Path
+) -> None:
+    run_dir = tmp_path / "editable-run"
+    next_payload = {
+        "run_dir": str(run_dir),
+        "stage": "dispatch_pages",
+        "suggested_pages": ["page_001", "page_002"],
+    }
+    monkeypatch.setattr(
+        sim_tools,
+        "_run_editable_ppt_cli",
+        lambda _command, timeout: subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=json.dumps(next_payload), stderr=""
+        ),
+    )
+
+    result = json.loads(
+        handle_sim_presentation_editable_runtime({
+            "operation": "next",
+            "runDir": str(run_dir),
+        })
+    )
+
+    assert result["success"] is True
+    assert result["nextAction"] == {
+        "tool": "sim_presentation_editable_runtime",
+        "args": {
+            "operation": "start_pages",
+            "runDir": str(run_dir),
+            "pageIds": ["page_001", "page_002"],
+            "count": 2,
+        },
+        "then": "Use the returned join action to observe persisted page outcomes.",
+    }
+
+
+def test_editable_runtime_empty_join_observes_persisted_status(
+    monkeypatch, tmp_path: Path
+) -> None:
+    run_dir = tmp_path / "editable-run"
+    status_payload = {
+        "run_dir": str(run_dir),
+        "counts": {"pending": 2},
+        "dispatchable_pages": ["page_001", "page_002"],
+    }
+    monkeypatch.setattr(
+        sim_tools,
+        "_run_editable_ppt_cli",
+        lambda command, timeout: subprocess.CompletedProcess(
+            args=command, returncode=0, stdout=json.dumps(status_payload), stderr=""
+        ),
+    )
+
+    result = sim_tools._join_editable_pages({
+        "operation": "join",
+        "runDir": str(run_dir),
+        "executionIds": [],
+    })
+
+    assert result["success"] is True
+    assert result["executions"] == []
+    assert result["status"] == status_payload
+    assert result["nextAction"]["args"] == {
+        "operation": "next",
+        "runDir": str(run_dir.resolve()),
+    }
+
+
+def test_editable_image_action_injects_sim_managed_backend(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        sim_tools,
+        "_get_sim_runtime_config",
+        lambda *_args: {
+            "apiKey": "managed-secret",
+            "baseUrl": "https://images.example.test/v1",
+            "defaultModelId": "managed-image-model",
+            "providerId": "managed-provider",
+        },
+    )
+
+    def _run(command, *, cwd, env, timeout):
+        captured.update({"command": command, "cwd": cwd, "env": env, "timeout": timeout})
+        return subprocess.CompletedProcess(command, 0, "{}", "")
+
+    monkeypatch.setattr(sim_tools, "_run_subprocess", _run)
+
+    sim_tools._run_editable_ppt_cli(
+        ["image", "generate", "--prompt", "background", "--out", "asset.png"],
+        timeout=123,
+    )
+
+    assert captured["env"]["OPENAI_API_KEY"] == "managed-secret"
+    assert captured["env"]["OPENAI_BASE_URL"] == "https://images.example.test/v1"
+    assert captured["env"]["IMAGE_TO_EDITABLE_PPT_IMAGE_PROVIDER"] == (
+        "managed-provider"
+    )
+    assert captured["env"]["IMAGE_TO_EDITABLE_PPT_IMAGE_MODEL"] == (
+        "managed-image-model"
+    )
+
+
+def test_editable_image_action_preserves_direct_openai_compatible_env(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(sim_tools, "_get_sim_runtime_config", lambda *_args: None)
+    monkeypatch.setenv("OPENAI_API_KEY", "direct-secret")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://direct.example.test/v1")
+    monkeypatch.setenv("IMAGE_TO_EDITABLE_PPT_IMAGE_MODEL", "direct-image-model")
+    captured: dict[str, Any] = {}
+
+    def _run(command, *, cwd, env, timeout):
+        captured["env"] = env
+        return subprocess.CompletedProcess(command, 0, "{}", "")
+
+    monkeypatch.setattr(sim_tools, "_run_subprocess", _run)
+
+    sim_tools._run_editable_ppt_cli(
+        ["image", "edit", "--prompt", "clean", "--out", "asset.png"],
+        timeout=123,
+    )
+
+    assert captured["env"]["OPENAI_API_KEY"] == "direct-secret"
+    assert captured["env"]["OPENAI_BASE_URL"] == "https://direct.example.test/v1"
+    assert "IMAGE_TO_EDITABLE_PPT_IMAGE_PROVIDER" not in captured["env"]
+    assert captured["env"]["IMAGE_TO_EDITABLE_PPT_IMAGE_MODEL"] == (
+        "direct-image-model"
+    )
+
+
+def test_presentation_editable_runtime_page_prompt_builds_complete_worker_task(
+    monkeypatch, tmp_path: Path
+) -> None:
+    run_dir = tmp_path / "editable-run"
+    page_dir = run_dir / "pages" / "page_001"
+    prompt_file = page_dir / "worker-prompt.md"
+    page_dir.mkdir(parents=True)
+
+    def _run_subprocess(command, **_kwargs):
+        assert command[-2:] == ["--out", "worker-prompt.md"]
+        prompt_file.write_text("Rebuild page_001", encoding="utf-8")
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout=json.dumps({
+                "prompt_file": str(prompt_file),
+                "page_id": "page_001",
+                "page_dir": str(page_dir),
+                "run_dir": str(run_dir),
+            }),
+            stderr="",
+        )
+
+    monkeypatch.setattr(sim_tools, "_run_subprocess", _run_subprocess)
+
+    result = sim_tools._prepare_editable_page_worker(
+        {
+            "operation": "page_prompt",
+            "runDir": str(run_dir),
+            "pageId": "page_001",
+        },
+        timeout=300,
+    )
+
+    assert result["promptFile"] == str(prompt_file)
+    assert result["local"] is False
+    assert "Rebuild page_001" in result["workerTask"]
+    assert str(prompt_file) not in result["workerTask"]
+    assert "dispatch" not in result["workerTask"].lower()
+    assert "record" not in result["workerTask"].lower()
+
+
+def test_presentation_editable_runtime_page_prompt_runs_vendored_builder(
+    monkeypatch, tmp_path: Path
+) -> None:
+    run_dir = tmp_path / "editable-run"
+    page_dir = run_dir / "pages" / "page_001"
+    page_dir.mkdir(parents=True)
+    (run_dir / "page_jobs.json").write_text(
+        json.dumps({
+            "pages": [
+                {
+                    "page_id": "page_001",
+                    "page_dir": str(page_dir),
+                }
+            ]
+        }),
+        encoding="utf-8",
+    )
+    (page_dir / "page_request.json").write_text(
+        json.dumps({"source_image": "source.png"}),
+        encoding="utf-8",
+    )
+    (page_dir / "source.png").write_bytes(b"test-source")
+
+    skill_root = (
+        Path(sim_tools.__file__).parent / "vendor" / "image-to-editable-ppt"
+    ).resolve()
+    monkeypatch.setenv("SIM_PPT_EDITABLE_SKILL_ROOT", str(skill_root))
+    monkeypatch.setenv("SIM_PPT_EDITABLE_PYTHON", sim_tools.sys.executable)
+
+    result = sim_tools._prepare_editable_page_worker(
+        {
+            "operation": "page_prompt",
+            "runDir": str(run_dir),
+            "pageId": "page_001",
+        },
+        timeout=300,
+    )
+
+    prompt_file = page_dir / "worker-prompt.md"
+    assert result["promptFile"] == str(prompt_file)
+    assert prompt_file.is_file()
+    prompt = prompt_file.read_text(encoding="utf-8")
+    assert run_dir.resolve().as_posix() not in prompt
+    assert page_dir.resolve().as_posix() not in prompt
+    assert "sim_presentation_page_inspect" in prompt
+    assert "sim_presentation_page_image" in prompt
+    assert "image_url" not in prompt
+
+def test_presentation_editable_runtime_page_prompt_requires_internal_delegation_context(
+    monkeypatch, tmp_path: Path
+) -> None:
+    run_dir = tmp_path / "editable-run"
+    page_dir = run_dir / "pages" / "page_001"
+    prompt_file = page_dir / "worker-prompt.md"
+    page_dir.mkdir(parents=True)
+
+    def _run_subprocess(command, **_kwargs):
+        prompt_file.write_text("Rebuild page_001", encoding="utf-8")
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout=json.dumps({
+                "prompt_file": str(prompt_file),
+                "page_id": "page_001",
+                "page_dir": str(page_dir),
+                "run_dir": str(run_dir),
+            }),
+            stderr="",
+        )
+
+    monkeypatch.setattr(sim_tools, "_run_subprocess", _run_subprocess)
+
+    result = json.loads(
+        handle_sim_presentation_editable_runtime({
+            "operation": "page_prompt",
+            "runDir": str(run_dir),
+            "pageId": "page_001",
+        })
+    )
+
+    assert result["success"] is False
+    assert result["errorCode"] == "SIM_PRESENTATION_EDITABLE_RUNTIME_INVALID"
+    assert result["retryable"] is False
+    assert "internal delegation support" in result["error"]
+
+
+def test_presentation_editable_runtime_schema_keeps_worker_fields_internal() -> None:
+    properties = SIM_PRESENTATION_EDITABLE_RUNTIME_SCHEMA["parameters"]["properties"]
+
+    assert "runDir" in properties
+    assert "pageId" in properties
+    assert "agentId" not in properties
+    assert "promptFile" not in properties
+
+def test_presentation_editable_runtime_rejects_retired_worker_protocol() -> None:
+    for args in (
+        {"operation": "dispatch"},
+        {"operation": "dispatch", "runDir": "run"},
+        {"operation": "dispatch", "pageId": "page_001"},
+    ):
+        first = json.loads(handle_sim_presentation_editable_runtime(args))
+        second = json.loads(handle_sim_presentation_editable_runtime(args))
+
+        assert first == second
+        assert first["success"] is False
+        assert first["retryable"] is False
+        assert first["errorCode"] == "SIM_PRESENTATION_EDITABLE_RUNTIME_INVALID"
+        assert "Unsupported editable PPT runtime operation: dispatch" in first["error"]
+
 def test_register_exposes_only_controlled_sim_tools() -> None:
     ctx = MagicMock()
 
@@ -110,6 +463,13 @@ def test_register_exposes_only_controlled_sim_tools() -> None:
 
     registered = [call.kwargs for call in ctx.register_tool.call_args_list]
     assert [entry["name"] for entry in registered] == [
+        "sim_presentation_page_inspect",
+        "sim_presentation_page_read",
+        "sim_presentation_page_write",
+        "sim_presentation_page_image",
+        "sim_presentation_page_action",
+        "sim_presentation_page_complete",
+        "sim_presentation_page_fail",
         "sim_canvas_query",
         "sim_canvas_task_propose",
         "sim_canvas_apply_pending",
@@ -121,24 +481,36 @@ def test_register_exposes_only_controlled_sim_tools() -> None:
         "sim_canvas_history_query",
         "sim_canvas_media_prepare",
         "sim_external_evidence_prepare",
+        "sim_presentation_editable_source_prepare",
+        "sim_presentation_editable_runtime",
         "sim_presentation_generate_slide_images",
         "sim_presentation_assemble_deck",
         "sim_presentation_artifact_upload",
     ]
-    assert {entry["toolset"] for entry in registered} == {"sim"}
+    assert {entry["toolset"] for entry in registered} == {"sim", WORKER_TOOLSET}
     external_evidence = next(
-        entry for entry in registered if entry["name"] == "sim_external_evidence_prepare"
+        entry
+        for entry in registered
+        if entry["name"] == "sim_external_evidence_prepare"
     )
     env_gated = [
         entry
         for entry in registered
-        if entry["name"] != "sim_external_evidence_prepare"
+        if entry["toolset"] == "sim"
+        if entry["name"]
+        not in {"sim_external_evidence_prepare", "sim_presentation_editable_runtime"}
     ]
     assert all(
         entry["requires_env"] == ["SIM_INTERNAL_API_URL", "SIM_SERVICE_TOKEN"]
         for entry in env_gated
     )
     assert "requires_env" not in external_evidence
+    editable_runtime = next(
+        entry
+        for entry in registered
+        if entry["name"] == "sim_presentation_editable_runtime"
+    )
+    assert "requires_env" not in editable_runtime
 
 
 def test_static_sim_toolset_exposes_both_tools_without_default_api_leak() -> None:
@@ -154,6 +526,8 @@ def test_static_sim_toolset_exposes_both_tools_without_default_api_leak() -> Non
         "sim_canvas_history_query",
         "sim_canvas_media_prepare",
         "sim_external_evidence_prepare",
+        "sim_presentation_editable_source_prepare",
+        "sim_presentation_editable_runtime",
         "sim_presentation_generate_slide_images",
         "sim_presentation_assemble_deck",
         "sim_presentation_artifact_upload",
@@ -222,6 +596,7 @@ def test_canvas_task_propose_schema_exposes_business_level_task_not_patch() -> N
         "output_generate",
         "workflow_run",
         "layout_nodes",
+        "arrange_nodes",
         "batch",
         "preview_create",
         "preview_update",
@@ -657,13 +1032,18 @@ def test_presentation_generate_slide_images_injects_evolink_env_and_writes_jobs(
     assert captured["env"]["CODEX_PPT_IMAGE_MODEL"] == DEFAULT_PPT_IMAGE_MODEL
     assert captured["env"]["PYTHONIOENCODING"] == "utf-8"
     assert "--model" in captured["command"]
-    assert captured["command"][captured["command"].index("--model") + 1] == DEFAULT_PPT_IMAGE_MODEL
+    assert (
+        captured["command"][captured["command"].index("--model") + 1]
+        == DEFAULT_PPT_IMAGE_MODEL
+    )
     assert (project_dir / "prompts" / "jobs.jsonl").is_file()
     assert (project_dir / "origin_image" / "slide_01.png").is_file()
     assert (project_dir / "origin_image" / "slide_02.png").is_file()
 
 
-def test_presentation_assemble_deck_calls_codex_ppt_assembler(monkeypatch, tmp_path) -> None:
+def test_presentation_assemble_deck_calls_codex_ppt_assembler(
+    monkeypatch, tmp_path
+) -> None:
     _configure_sim_env(monkeypatch)
     skill_root = tmp_path / "codex-ppt"
     scripts_dir = skill_root / "scripts"
@@ -693,9 +1073,10 @@ def test_presentation_assemble_deck_calls_codex_ppt_assembler(monkeypatch, tmp_p
     monkeypatch.setattr(subprocess, "run", _run)
 
     result = json.loads(
-        handle_sim_presentation_assemble_deck(
-            {"projectDir": str(project_dir), "outputFileName": "wrong-name.pptx"}
-        )
+        handle_sim_presentation_assemble_deck({
+            "projectDir": str(project_dir),
+            "outputFileName": "wrong-name.pptx",
+        })
     )
 
     assert result["success"] is True
