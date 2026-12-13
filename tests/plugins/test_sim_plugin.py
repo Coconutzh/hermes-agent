@@ -1005,7 +1005,8 @@ def test_presentation_generate_slide_images_injects_evolink_env_and_writes_jobs(
         jobs_path = Path(command[command.index("--input") + 1])
         for raw in jobs_path.read_text(encoding="utf-8").splitlines():
             job = json.loads(raw)
-            (out_dir / job["out"]).write_bytes(b"png")
+            from PIL import Image
+            Image.new("RGB", (4, 4)).save(out_dir / job["out"])
         return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr(subprocess, "run", _run)
@@ -1039,6 +1040,46 @@ def test_presentation_generate_slide_images_injects_evolink_env_and_writes_jobs(
     assert (project_dir / "prompts" / "jobs.jsonl").is_file()
     assert (project_dir / "origin_image" / "slide_01.png").is_file()
     assert (project_dir / "origin_image" / "slide_02.png").is_file()
+
+
+def test_slide_batch_retries_only_missing_or_changed_pages(monkeypatch, tmp_path):
+    from PIL import Image
+
+    calls = []
+
+    def render(command, **kwargs):
+        out_dir = Path(command[command.index("--out-dir") + 1])
+        jobs = Path(command[command.index("--input") + 1])
+        calls.append([])
+        for line in jobs.read_text(encoding="utf-8").splitlines():
+            job = json.loads(line)
+            calls[-1].append(job["prompt"])
+            if len(calls) == 1 and job["prompt"] == "p2":
+                continue
+            Image.new("RGB", (4, 4)).save(out_dir / job["out"])
+        return subprocess.CompletedProcess(command, int(len(calls) == 1), "", "")
+
+    monkeypatch.setattr(sim_tools, "_resolve_codex_ppt_skill_root", lambda: tmp_path)
+    monkeypatch.setattr(sim_tools, "_resolve_codex_ppt_python", lambda root: "python")
+    monkeypatch.setattr(sim_tools, "_build_codex_ppt_image_env", lambda: ({}, {}))
+    monkeypatch.setattr(sim_tools, "_run_subprocess", render)
+    slides = [{"index": i, "prompt": f"p{i}"} for i in (1, 2, 3)]
+
+    def run(**kwargs):
+        return json.loads(handle_sim_presentation_generate_slide_images({
+            "projectDir": str(tmp_path), "slides": slides, **kwargs,
+        }))
+
+    assert "Failed slides: [2]" in run()["stderr"]
+    assert run()["reusedSlideIndexes"] == [1, 3]
+    assert run()["reusedSlideIndexes"] == [1, 2, 3]
+    assert calls == [["p1", "p2", "p3"], ["p2"]]
+    slides[0]["prompt"] = "updated"
+    (tmp_path / "origin_image" / "slide_03.png").write_bytes(b"truncated")
+    assert run()["reusedSlideIndexes"] == [2]
+    assert calls[-1] == ["updated", "p3"]
+    assert run(force=True)["reusedSlideIndexes"] == []
+    assert calls[-1] == ["updated", "p2", "p3"]
 
 
 def test_presentation_assemble_deck_calls_codex_ppt_assembler(

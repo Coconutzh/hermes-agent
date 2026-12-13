@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
+import tempfile
 import json
 import os
 import re
@@ -1500,8 +1502,8 @@ SIM_PRESENTATION_SLIDE_IMAGES_GENERATE_SCHEMA: Dict[str, Any] = {
             },
             "force": {
                 "type": "boolean",
-                "description": "Overwrite existing slide images.",
-                "default": True,
+                "description": "Reuse completed slides in the same projectDir unless explicitly regenerating. Set true only for an intentional redraw.",
+                "default": False,
             },
             "traceId": {
                 "type": "string",
@@ -3249,11 +3251,6 @@ def _prepare_slide_jobs(args: Dict[str, Any], project_dir: Path) -> Dict[str, An
             job["fields"] = fields
         jobs.append((index, job))
 
-        (prompts_dir / f"slide_{index:02d}.json").write_text(
-            json.dumps({"index": index, **job}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
     jobs.sort(key=lambda item: item[0])
     jobs_path = prompts_dir / "jobs.jsonl"
     jobs_path.write_text(
@@ -3265,11 +3262,12 @@ def _prepare_slide_jobs(args: Dict[str, Any], project_dir: Path) -> Dict[str, An
         {
             "index": index,
             "imagePath": str((origin_dir / job["out"]).resolve()),
-            "promptPath": str((prompts_dir / f"slide_{index:02d}.json").resolve()),
+            "promptPath": str(prompts_dir / f"slide_{index:02d}.json"),
         }
         for index, job in jobs
     ]
     return {
+        "jobs": jobs,
         "jobsPath": jobs_path,
         "originImageDir": origin_dir,
         "slidePaths": slide_paths,
@@ -3285,6 +3283,69 @@ def _positive_int_arg(
             return value
         raise ValueError(f"{key} must be between 1 and {maximum}")
     return default
+
+
+def _slide_digest(path: Path) -> str | None:
+    if not path.is_file() or path.is_symlink() or not path.stat().st_size:
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _run_slide_jobs(prepared, command, skill_root, child_env, settings, force):
+    """Publish only complete images. The manifest records successful input/output pairs."""
+    from PIL import Image
+
+    pending = []
+    reused = []
+    for (index, job), paths in zip(prepared["jobs"], prepared["slidePaths"]):
+        prompt = Path(paths["promptPath"])
+        image = prepared["originImageDir"] / job["out"]
+        spec = {"index": index, **job, "render": settings}
+        if not force and prompt.is_file():
+            try:
+                previous = json.loads(prompt.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                previous = None
+            digest = _slide_digest(image)
+            if digest and previous == {**spec, "sha256": digest}:
+                reused.append(index)
+                continue
+        pending.append((job, prompt, image, spec))
+
+    prepared["reused"] = reused
+    if not pending:
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    with tempfile.TemporaryDirectory(dir=prepared["originImageDir"].parent) as temp:
+        stage = Path(temp)
+        batch = stage / "pending.jsonl"
+        batch.write_text(
+            "".join(json.dumps(job, ensure_ascii=False) + "\n" for job, *_ in pending),
+            encoding="utf-8",
+        )
+        command[command.index("--input") + 1] = str(batch)
+        command[command.index("--out-dir") + 1] = str(stage)
+        result = _run_subprocess(command, cwd=skill_root, env=child_env)
+        failed = []
+        for job, prompt, image, spec in pending:
+            generated = stage / job["out"]
+            try:
+                with Image.open(generated) as picture:
+                    picture.load()
+            except (OSError, ValueError):
+                failed.append(spec["index"])
+                continue
+            manifest = stage / prompt.name
+            manifest.write_text(
+                json.dumps({**spec, "sha256": _slide_digest(generated)}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            generated.replace(image)
+            manifest.replace(prompt)
+        if failed:
+            result.returncode = result.returncode or 1
+            result.stderr = f"Failed slides: {failed}\n{result.stderr or ''}"
+        return result
 
 
 def handle_sim_presentation_generate_slide_images(
@@ -3328,10 +3389,11 @@ def handle_sim_presentation_generate_slide_images(
             "--max-attempts",
             str(max_attempts),
         ]
-        if args.get("force") is not False:
-            command.append("--force")
-
-        result = _run_subprocess(command, cwd=skill_root, env=child_env)
+        result = _run_slide_jobs(
+            prepared, command, skill_root, child_env,
+            {"model": DEFAULT_PPT_IMAGE_MODEL, "size": size, "quality": quality},
+            args.get("force") is True,
+        )
         if result.returncode != 0:
             return _error(
                 "codex-ppt slide image generation failed",
@@ -3364,6 +3426,7 @@ def handle_sim_presentation_generate_slide_images(
             "jobsPath": str(prepared["jobsPath"]),
             "originImageDir": str(prepared["originImageDir"]),
             "slides": prepared["slidePaths"],
+            "reusedSlideIndexes": prepared["reused"],
             "slideCount": len(prepared["slidePaths"]),
             "size": size,
             "quality": quality,
