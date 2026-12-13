@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -118,6 +119,9 @@ DEFAULT_PPT_IMAGE_CONCURRENCY = 3
 DEFAULT_PPT_IMAGE_MAX_ATTEMPTS = 3
 DEFAULT_PPT_COMMAND_TIMEOUT_SECONDS = 60 * 60
 DEFAULT_EDITABLE_PPT_COMMAND_TIMEOUT_SECONDS = 2 * 60 * 60
+# Product-image separation may span several sequential image calls. Leave
+# headroom for the final upload within SIM's 30-minute request budget.
+EDITABLE_PAGE_TIMEOUT_SECONDS = 20 * 60
 MAX_EDITABLE_PAGE_WORKERS = 20
 _EDITABLE_PAGE_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_EDITABLE_PAGE_WORKERS,
@@ -2398,6 +2402,29 @@ def _sanitize_path_component(value: str, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _editable_resume_dir(args: Dict[str, Any], inputs: List[str]) -> Path | None:
+    if len(inputs) != 1:
+        return None
+    root = _sim_editable_presentation_cache_dir().resolve()
+    source = Path(inputs[0]).resolve()
+    marker = source.parent / ".sim-source"
+    if (source.suffix.lower() != ".pptx" or not source.is_relative_to(root)
+            or not marker.is_file() or marker.is_symlink()):
+        return None
+    scope = marker.read_text(encoding="ascii")
+    if not re.fullmatch("[0-9a-f]{64}", scope):
+        return None
+    options = [scope, args.get("dpi", 180), bool(args.get("noTextHints"))]
+    digest = hashlib.sha256(json.dumps(options).encode())
+    with source.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    directory = root / ("sim-resume-" + digest.hexdigest())
+    if directory.is_symlink():
+        raise ValueError("Invalid editable presentation cache directory")
+    return directory
+
+
 def _resolve_editable_prepare_job_dir(args: Dict[str, Any]) -> Path:
     raw = str(args.get("jobDir") or "").strip()
     if raw:
@@ -2809,8 +2836,10 @@ def _run_editable_page_child(
     from tools.delegate_tool import run_trusted_internal_child
 
     try:
+        child._sim_page_deadline = time.monotonic() + EDITABLE_PAGE_TIMEOUT_SECONDS
         entry = run_trusted_internal_child(
-            goal=str(prepared["workerTask"]), child=child, parent_agent=parent_agent
+            goal=str(prepared["workerTask"]), child=child, parent_agent=parent_agent,
+            timeout_seconds=EDITABLE_PAGE_TIMEOUT_SECONDS,
         )
     except Exception as exc:
         entry = {
@@ -2879,6 +2908,7 @@ def _start_editable_pages(
     run_dir, page_ids = _pending_editable_pages(args)
     scheduled = []
     rejected = []
+    batch = []
     for page_id in page_ids:
         prepared_args = {
             "operation": "page_prompt",
@@ -2917,6 +2947,7 @@ def _start_editable_pages(
                 raise EditableRuntimeError(
                     "WORKER_EXITED_WITHOUT_RESULT", detail, True
                 ) from exc
+            batch.append(future)
             _remember_editable_page_future(context["executionId"], future)
             scheduled.append(
                 {
@@ -2945,6 +2976,14 @@ def _start_editable_pages(
                     "retryable": False,
                 }
             )
+    if batch and run_dir.name.startswith("sim-resume-"):
+        # Do not return control to the parent LLM while a paid SIM batch is
+        # still running. All siblings drain, even if one page fails early.
+        wait(batch)
+        for future in batch:
+            outcome = future.result()
+            if not outcome.get("success"):
+                return {**outcome, "operation": "start_pages", "terminal": True}
     execution_ids = [item["executionId"] for item in scheduled]
     return {
         "success": bool(scheduled) or not page_ids,
@@ -3056,7 +3095,10 @@ def _join_editable_pages(args: Dict[str, Any]) -> Dict[str, Any]:
         "executions": executions,
         "nextAction": {
             "tool": "sim_presentation_editable_runtime",
-            "args": {"operation": "next" if terminal else "status", "runDir": run_dir},
+            "args": {"operation": "next", "runDir": run_dir} if terminal else {
+                "operation": "join", "runDir": run_dir,
+                "executionIds": normalized_ids, "waitSeconds": 30,
+            },
         },
         "traceId": args.get("traceId") or None,
     }
@@ -4032,6 +4074,10 @@ def handle_sim_presentation_editable_source_prepare(
         if not data.startswith(b"PK"):
             raise ValueError("Source download is not a valid PPTX package")
         target_path.write_bytes(data)
+        # Scope resume to the authorized source and its exact bytes, not an
+        # agent-supplied trace label. Never persist the URL or credentials.
+        scope = hashlib.sha256(source_url.encode()).hexdigest()
+        (target_dir / ".sim-source").write_text(scope, encoding="ascii")
         return _json({
             "success": True,
             "answer": "Editable PPT source prepared",
@@ -4125,7 +4171,10 @@ def handle_sim_presentation_editable_runtime(args: Dict[str, Any], **_kw: Any) -
                 resolved_inputs.append(str(resolved))
             if not resolved_inputs:
                 raise ValueError("prepare requires at least one existing input path")
-            prepared_run_dir = _resolve_editable_prepare_job_dir(args)
+            prepared_run_dir = (
+                _editable_resume_dir(args, resolved_inputs)
+                or _resolve_editable_prepare_job_dir(args)
+            )
             command = ["prepare", "--job-dir", str(prepared_run_dir)]
             if args.get("outRoot"):
                 command.extend([
@@ -4164,7 +4213,8 @@ def handle_sim_presentation_editable_runtime(args: Dict[str, Any], **_kw: Any) -
                 "reconcile",
                 str(Path(run_dir).expanduser()),
                 "--heartbeat-timeout",
-                str(args.get("heartbeatTimeoutSeconds") or 900),
+                str(max(EDITABLE_PAGE_TIMEOUT_SECONDS + 60,
+                        int(args.get("heartbeatTimeoutSeconds") or 900))),
             ]
             if args.get("confirmLegacyLost") is True:
                 command.append("--confirm-legacy-lost")

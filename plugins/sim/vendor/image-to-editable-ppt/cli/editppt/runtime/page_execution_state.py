@@ -509,6 +509,29 @@ def _validate_artifacts(run_dir, page):
     return paths
 
 
+def _resume_hashes(run_dir, page, paths):
+    """Bind a reusable result to the actual inputs used by the deck builder."""
+    directory = page_dir_for(run_dir, page)
+    images = read_json(paths["page_manifest"]).get("images", [])
+    files = [directory / "source.png", _page_request_file(run_dir, page)]
+    files.extend(resolve_inside(directory, item["path"]) for item in images)
+    return {rel_to_run(run_dir, path): sha256_file(path) for path in files}
+
+
+def reusable_result(run_dir, page):
+    result = page.get("result") or {}
+    if page.get("status") not in {"recorded", "accepted"} or not result.get("validation_passed"):
+        return False
+    try:
+        _, paths = _artifact_paths(run_dir, page)
+        return (
+            result.get("hashes") == {key: sha256_file(path) for key, path in paths.items()}
+            and result.get("inputs") == _resume_hashes(run_dir, page, paths)
+        )
+    except (OSError, ValueError, ExecutionStateError, KeyError, TypeError):
+        return False
+
+
 def complete_execution(run_target, execution_id, lease_id, child_task_id):
     run_dir = run_dir_from_target(run_target)
     with page_jobs_lock(run_dir):
@@ -547,6 +570,10 @@ def complete_execution(run_target, execution_id, lease_id, child_task_id):
 
     try:
         paths = _validate_artifacts(run_dir, page)
+        try:
+            inputs = _resume_hashes(run_dir, page, paths)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ExecutionStateError("PAGE_VALIDATION_FAILED", "Invalid page input or image asset") from exc
     except ExecutionStateError as exc:
         with page_jobs_lock(run_dir):
             jobs = load_jobs(run_dir)
@@ -592,6 +619,7 @@ def complete_execution(run_target, execution_id, lease_id, child_task_id):
             "recorded_at": timestamp,
             "outputs": {key: rel_to_run(run_dir, path) for key, path in paths.items()},
             "hashes": hashes,
+            "inputs": inputs,
             "validation_passed": True,
         }
         page["status"] = "recorded"

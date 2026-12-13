@@ -368,3 +368,28 @@ def test_page_image_maps_enum_to_real_image_and_rejects_scope_escape(
     assert escaped["success"] is False
     assert escaped["errorCode"] in {"CONTEXT_HASH_MISMATCH", "ARTIFACT_SCOPE_VIOLATION"}
     assert len(calls) == 1
+
+
+def test_missing_image_edit_fields_can_be_corrected(monkeypatch, tmp_path: Path) -> None:
+    run_dir, _context, agent = _make_bound_context(tmp_path)
+    original = sim_tools._run_editable_ppt_cli
+    edits = []
+
+    def fake_image(command, *, timeout):
+        if command[:2] == ["image", "edit"]:
+            edits.append(command)
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        return original(command, timeout=timeout)
+
+    monkeypatch.setattr(sim_tools, "_run_editable_ppt_cli", fake_image)
+    args = {"action": "image_edit", "prompt": "Separate product"}
+    result = json.loads(handle_page_action(args, parent_agent=agent))
+    assert result["retryable"] and not result.get("terminal")
+    assert execution.load_jobs(run_dir)["pages"][0]["status"] == "running"
+    assert not edits
+    args["outputName"] = "sheet.png"
+    assert json.loads(handle_page_action(args, parent_agent=agent))["success"]
+    assert len(edits) == 1
+    agent._sim_page_deadline = 0
+    assert not json.loads(handle_page_action(args, parent_agent=agent))["success"]
+    assert len(edits) == 1

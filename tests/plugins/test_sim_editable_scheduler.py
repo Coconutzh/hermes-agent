@@ -154,7 +154,8 @@ def _install_scripted_children(monkeypatch, active_samples: list[int]) -> None:
         )
         return child, {"childTaskId": child_task_id, "bound": "true"}
 
-    def _run(*, goal, child, parent_agent):
+    def _run(*, goal, child, parent_agent, timeout_seconds):
+        assert timeout_seconds == sim_tools.EDITABLE_PAGE_TIMEOUT_SECONDS
         time.sleep(0.05)
         context = child._trusted_runtime_context[WORKER_CONTEXT_KEY]
         page_id = context["pageId"]
@@ -311,3 +312,60 @@ def test_submit_failure_closes_and_unregisters_bound_child(
     assert page["attempt_history"][-1]["failure"]["code"] == (
         "WORKER_EXITED_WITHOUT_RESULT"
     )
+
+
+def test_resume_only_missing_or_corrupt_pages(monkeypatch, tmp_path: Path) -> None:
+    from prepare_deck_run import resume_pages
+
+    run_dir = _make_run(tmp_path, page_count=2, concurrency=2).rename(tmp_path / "sim-resume-test")
+    _write_json(run_dir / "deck_manifest.json", {"page_count": 2})
+    _install_scripted_children(monkeypatch, [])
+    batch = sim_tools._start_editable_pages(
+        {"runDir": str(run_dir), "pageIds": ["page_002"]},
+        parent_agent=SimpleNamespace(), timeout=300,
+    )
+    assert batch["success"]
+    jobs = execution.load_jobs(run_dir)
+    assert jobs["pages"][1]["status"] == "recorded"
+    jobs["pages"][0]["status"] = "blocked"
+    execution.save_jobs(run_dir, jobs)
+    resume_pages(run_dir)
+    assert len(_run_all_pages(run_dir, 2, SimpleNamespace())) == 1
+    assert execution.load_jobs(run_dir)["pages"][1]["result"] == jobs["pages"][1]["result"]
+    resume_pages(run_dir)
+    assert _run_all_pages(run_dir, 2, SimpleNamespace()) == []
+    (run_dir / "pages/page_002/page.pptx").write_bytes(b"corrupt")
+    resume_pages(run_dir)
+    assert sim_tools._pending_editable_pages({"runDir": str(run_dir)})[1] == ["page_002"]
+
+
+def test_implicit_header_fill_below_low_index_text() -> None:
+    from build_pptx_from_manifest import normalize_manifest, slide_xml
+
+    manifest = _manifest("page_001")
+    manifest["text_boxes"][0]["z_index"] = 41
+    shape = manifest["shapes"][0]
+    shape.pop("z_index", None)
+    shape["fill"] = "#D6E8F7"
+    xml = slide_xml(normalize_manifest(manifest))
+    assert xml.index("D6E8F7") < xml.index("page_001")
+    shape["z_index"] = 50
+    xml = slide_xml(normalize_manifest(manifest))
+    assert xml.index("D6E8F7") > xml.index("page_001")
+
+
+def test_sim_retries_scoped_by_source_and_render_settings(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(sim_tools, "_sim_editable_presentation_cache_dir", lambda: tmp_path)
+    source = tmp_path / "original.pptx"
+    marker = tmp_path / ".sim-source"
+    source.write_bytes(b"first")
+    marker.write_text("a" * 64)
+    paths = [str(source)]
+    cache = sim_tools._editable_resume_dir({}, paths)
+    assert cache and cache == sim_tools._editable_resume_dir({}, paths)
+    assert cache != sim_tools._editable_resume_dir({"dpi": 240}, paths)
+    marker.write_text("b" * 64)
+    assert cache != sim_tools._editable_resume_dir({}, paths)
+    marker.write_text("a" * 64)
+    source.write_bytes(b"changed")
+    assert cache != sim_tools._editable_resume_dir({}, paths)

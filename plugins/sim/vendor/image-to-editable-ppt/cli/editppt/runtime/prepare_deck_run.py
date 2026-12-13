@@ -5,7 +5,8 @@ from pathlib import Path
 from PIL import Image
 
 from deck_run_state import now_iso, read_json, rel_to_run, save_deck, set_run_status, sha256_file, write_json
-from deck_run_state import DEFAULT_MAX_CONCURRENT_PAGES
+from deck_run_state import DEFAULT_MAX_CONCURRENT_PAGES, active_pages, load_jobs, page_jobs_lock, save_jobs, update_jobs_run_status
+from page_execution_state import reusable_result
 from _input_normalization import normalize_inputs
 
 
@@ -175,6 +176,33 @@ def upgrade_deck_manifest(deck_path, max_concurrent_pages):
     return deck
 
 
+def resume_pages(run_dir):
+    """Called under the page state lock on a new request for the same source."""
+    jobs = load_jobs(run_dir)
+    if active_pages(jobs):
+        raise ValueError("Editable page workers are still active; wait for them to finish")
+    deck = read_json(run_dir / "deck_manifest.json")
+    if not jobs.get("pages") or len(jobs["pages"]) != deck["page_count"]:
+        raise ValueError("Incomplete editable page state")
+    jobs["run_status"] = "inputs_prepared"
+    for page in jobs["pages"]:
+        if reusable_result(run_dir, page):
+            continue
+        page.update(status="pending", result=None, accepted=False, dispatch=None,
+                    current_execution_id=None, failure=None)
+    update_jobs_run_status(jobs)
+    save_jobs(run_dir, jobs)
+    set_run_status(run_dir, jobs["run_status"], "resumed verified page results")
+    return deck
+
+
+def prepare(args):
+    deck_path = normalize_inputs(args.inputs, out_root=args.out_root, job_dir=args.job_dir, dpi=args.dpi)
+    if not (deck_path.parent / "pages").exists():
+        raise SystemExit(f"Input normalization did not create pages/: {deck_path.parent}")
+    return deck_path, upgrade_deck_manifest(deck_path, args.max_concurrent_pages)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Create a stable image-to-editable-ppt run directory.")
     parser.add_argument("inputs", nargs="+")
@@ -191,11 +219,16 @@ def main():
     if args.max_concurrent_pages < 1:
         raise SystemExit("--max-concurrent-pages must be >= 1")
 
-    deck_path = normalize_inputs(args.inputs, out_root=args.out_root, job_dir=args.job_dir, dpi=args.dpi)
-    run_dir = deck_path.parent
-    if not (run_dir / "pages").exists():
-        raise SystemExit(f"Input normalization did not create pages/: {run_dir}")
-    deck = upgrade_deck_manifest(deck_path, args.max_concurrent_pages)
+    run_dir = Path(args.job_dir).resolve() if args.job_dir else None
+    if run_dir and run_dir.name.startswith("sim-resume-"):
+        with page_jobs_lock(run_dir):
+            if (run_dir / "page_jobs.json").is_file():
+                deck_path = run_dir / "deck_manifest.json"
+                deck = resume_pages(run_dir)
+            else:
+                deck_path, deck = prepare(args)
+    else:
+        deck_path, deck = prepare(args)
     print(deck_path)
     print(f"run_id={deck['run_id']}")
     print(f"pages={deck['page_count']}")

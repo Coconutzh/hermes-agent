@@ -1599,7 +1599,7 @@ def _run_single_child(
 
         # Run child with a hard timeout to prevent indefinite blocking
         # when the child's API call or tool-level HTTP request hangs.
-        child_timeout = _get_child_timeout()
+        child_timeout = _kwargs.get("trusted_timeout_seconds") or _get_child_timeout()
         _timeout_executor = ThreadPoolExecutor(
             max_workers=1,
             # Install a non-interactive approval callback in the worker thread
@@ -2085,10 +2085,12 @@ def build_trusted_internal_child(
 
 
 def run_trusted_internal_child(
-    *, goal: str, child: Any, parent_agent: Any
+    *, goal: str, child: Any, parent_agent: Any, timeout_seconds: Optional[float] = None
 ) -> Dict[str, Any]:
     """Run an already-created trusted child and return its terminal result."""
-    return _run_single_child(0, goal, child, parent_agent)
+    return _run_single_child(
+        0, goal, child, parent_agent, trusted_timeout_seconds=timeout_seconds
+    )
 
 
 def discard_trusted_internal_child(*, child: Any, parent_agent: Any) -> None:

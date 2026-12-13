@@ -266,6 +266,19 @@ def normalize_manifest(manifest):
     ]
     for key in ("images", "shapes"):
         normalized[key] = [normalize_position_item(normalized, item) for item in normalized.get(key, [])]
+    # An implicit fill must not obscure labels with an explicit low z_index.
+    # Resolve this once for both the preview and the OOXML drawing order.
+    for shape in normalized.get("shapes", []):
+        if "z_index" in shape or shape.get("type") != "rect" or shape.get("fill") in (None, "", "none"):
+            continue
+        left, top = shape.get("left", 0), shape.get("top", 0)
+        right = left + shape.get("width", 0)
+        bottom = top + shape.get("height", 0)
+        for label in normalized["text_boxes"]:
+            x = label.get("left", 0) + label.get("width", 0) / 2
+            y = label.get("top", 0) + label.get("height", 0) / 2
+            if left <= x <= right and top <= y <= bottom:
+                shape["z_index"] = min(shape.get("z_index", 100), float(label.get("z_index", 300)) - 1)
     return normalized
 
 

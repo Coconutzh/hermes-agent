@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import tempfile
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -104,7 +107,11 @@ PAGE_IMAGE_SCHEMA = {
 
 PAGE_ACTION_SCHEMA = {
     "name": "sim_presentation_page_action",
-    "description": "Run an allowlisted structured editppt action inside the runtime-bound page.",
+    "description": (
+        "Run one page action. Both image_edit and image_generate require prompt "
+        "and outputName (a filename such as sheet.png) as top-level parameters. "
+        "For image_edit use inputKinds=['source'] to reference the original."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -272,6 +279,10 @@ def _run_cli(command: list[str], timeout: int = 900) -> dict[str, Any]:
 
     try:
         result = _run_editable_ppt_cli(command, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise WorkerToolError(
+            "WORKER_EXITED_WITHOUT_RESULT", "Page action exceeded its remaining time budget"
+        ) from exc
     except ValueError as exc:
         if command[:2] in (["image", "generate"], ["image", "edit"]):
             raise WorkerToolError(
@@ -507,7 +518,9 @@ def handle_page_image(args: dict[str, Any], **kwargs: Any) -> str:
 
 
 def _asset_path(page_dir: Path, name: str) -> Path:
-    if not name or Path(name).name != name:
+    if not name or Path(name).name != name or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.(?:png|jpe?g|webp)", name, re.I
+    ):
         raise WorkerToolError(
             "ARTIFACT_SCOPE_VIOLATION", "Asset name must be a single image filename"
         )
@@ -522,6 +535,14 @@ def handle_page_action(args: dict[str, Any], **kwargs: Any) -> str:
         page_dir = _page_dir(context)
         action = str(args.get("action") or "")
         timeout = 1800
+        deadline = getattr(kwargs.get("parent_agent"), "_sim_page_deadline", None)
+        if isinstance(deadline, (int, float)):
+            # Leave time to report the result before the delegated worker expires.
+            timeout = min(timeout, int(deadline - time.monotonic()) - 10)
+            if timeout <= 0:
+                raise WorkerToolError(
+                    "WORKER_EXITED_WITHOUT_RESULT", "Page worker deadline reached"
+                )
         if action == "build":
             command = ["page", "build", str(page_dir)]
         elif action == "contact_sheet":
@@ -539,7 +560,10 @@ def handle_page_action(args: dict[str, Any], **kwargs: Any) -> str:
             output_name = str(args.get("outputName") or "").strip()
             if not prompt or not output_name:
                 raise WorkerToolError(
-                    "ARTIFACT_SCOPE_VIOLATION", f"{action} requires prompt and outputName"
+                    "INVALID_IMAGE_ARGUMENTS",
+                    f"{action} requires both prompt and outputName (e.g. sheet.png). "
+                    "Retry this action with both fields; no image was requested.",
+                    retryable=True,
                 )
             output = _asset_path(page_dir, output_name)
             command = ["image", "generate" if action == "image_generate" else "edit"]
