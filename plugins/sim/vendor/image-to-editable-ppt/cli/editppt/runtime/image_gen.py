@@ -437,6 +437,7 @@ def _request_json(
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
+        "User-Agent": EVOLINK_USER_AGENT,
     }
     data = None
     if body is not None:

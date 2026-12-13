@@ -616,6 +616,14 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                                 "title": {"type": "string"},
                                 "content": {
                                     "type": "object",
+                                    "description": "Write the actual copy in text, not just the title. Use imagePrompt, videoPrompt or audioPrompt for media.",
+                                    "properties": {
+                                        "text": {"type": "string"},
+                                        "textHtml": {"type": "string"},
+                                        "imagePrompt": {"type": "string"},
+                                        "videoPrompt": {"type": "string"},
+                                        "audioPrompt": {"type": "string"},
+                                    },
                                     "additionalProperties": True,
                                 },
                                 "fields": {
@@ -657,6 +665,14 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                                 },
                                 "content": {
                                     "type": "object",
+                                    "description": "Write the actual copy in text, not just the title. Use imagePrompt, videoPrompt or audioPrompt for media.",
+                                    "properties": {
+                                        "text": {"type": "string"},
+                                        "textHtml": {"type": "string"},
+                                        "imagePrompt": {"type": "string"},
+                                        "videoPrompt": {"type": "string"},
+                                        "audioPrompt": {"type": "string"},
+                                    },
                                     "additionalProperties": True,
                                 },
                                 "fields": {
@@ -670,6 +686,7 @@ SIM_CANVAS_TASK_PROPOSE_SCHEMA: Dict[str, Any] = {
                     "deleteNodeIds": {"type": "array", "items": {"type": "string"}},
                     "connections": {
                         "type": "array",
+                        "description": "Visual edges only. For content flow use references instead; they also create a visible edge.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -3506,6 +3523,11 @@ def _build_presentation_artifact_body(args: Dict[str, Any]) -> Dict[str, Any]:
         value = context.get(key) if isinstance(context.get(key), str) else args.get(key)
         if isinstance(value, str) and value.strip():
             body[key] = value.strip()
+
+    # Only the trusted SIM session can bind an upload to a credit reservation.
+    operation_id = context.get("creditOperationId")
+    if isinstance(operation_id, str) and operation_id.strip():
+        body["creditOperationId"] = operation_id.strip()
 
     slide_count = args.get("slideCount")
     if isinstance(slide_count, int):

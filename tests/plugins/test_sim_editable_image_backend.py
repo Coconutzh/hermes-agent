@@ -136,7 +136,7 @@ def test_evolink_edit_uploads_inputs_and_uses_generation_task_api(
     assert calls[0]["body"]["file_name"].endswith(".png")
     assert calls[1]["body"]["file_name"].startswith("mask-")
     assert calls[1]["body"]["file_name"].endswith(".png")
-    assert calls[-1]["headers"]["user-agent"] == "Hermes-SIM-EditablePPT/1.0"
+    assert all(call["headers"]["user-agent"] == "Hermes-SIM-EditablePPT/1.0" for call in calls)
     assert all("/images/edits" not in call["url"] for call in calls)
 
 
@@ -209,3 +209,15 @@ def test_evolink_task_failure_preserves_provider_error(monkeypatch, tmp_path: Pa
 
     with pytest.raises(RuntimeError, match="invalid parameters"):
         image_gen.main()
+
+
+def test_editable_preview_uses_linux_cjk_font_when_available(monkeypatch):
+    runtime = IMAGE_GEN_PATH.with_name("build_pptx_from_manifest.py")
+    spec = importlib.util.spec_from_file_location("editable_preview_fonts", runtime)
+    assert spec and spec.loader
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    noto = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+    monkeypatch.setattr(Path, "exists", lambda self: self.as_posix() in {noto, "custom.ttf"})
+    assert builder.choose_preview_font(None) == noto
+    assert builder.choose_preview_font("custom.ttf") == "custom.ttf"

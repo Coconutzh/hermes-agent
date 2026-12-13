@@ -1169,3 +1169,13 @@ def test_external_evidence_prepare_flags_secret_like_content_without_sim_env(
     assert result["success"] is True
     assert result["promptInjectionRisk"] == "high"
     assert any(flag["code"] == "openai_key" for flag in result["riskFlags"])
+
+
+def test_upload_uses_only_session_credit_operation(tmp_path, monkeypatch):
+    deck = tmp_path / "deck.pptx"
+    deck.write_bytes(b"test")
+    args = {"projectDir": str(tmp_path), "pptxPath": str(deck), "creditOperationId": "untrusted"}
+    monkeypatch.setattr(sim_tools, "_sim_context", lambda: {"creditOperationId": " reserved "})
+    assert sim_tools._build_presentation_artifact_body(args)["creditOperationId"] == "reserved"
+    monkeypatch.setattr(sim_tools, "_sim_context", lambda: {})
+    assert "creditOperationId" not in sim_tools._build_presentation_artifact_body(args)
