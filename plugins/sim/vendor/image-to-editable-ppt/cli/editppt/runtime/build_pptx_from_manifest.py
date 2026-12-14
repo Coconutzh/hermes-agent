@@ -329,8 +329,6 @@ def text_box_xml(idx, item):
     height = emu(item.get("height", 0.4))
     rotation = item.get("rotation")
     rotation_attr = f' rot="{int(float(rotation) * 60000)}"' if rotation not in (None, "") else ""
-    font_size = int(float(item.get("font_size", 18)) * 100)
-    font = xml_text(item.get("font", "PingFang SC"))
     align = item.get("align", "left")
     anchor = item.get("valign", "top")
     wrap = item.get("wrap", "none")
@@ -339,31 +337,39 @@ def text_box_xml(idx, item):
     paragraphs = item.get("paragraphs")
     runs = item.get("runs")
 
-    def run_xml(run):
+    def character_properties(tag, run):
         run_font_size = int(float(run.get("font_size", item.get("font_size", 18))) * 100)
         run_font = xml_text(run.get("font", item.get("font", "PingFang SC")))
         run_color = hex_color(run.get("color", item.get("color", "#111111")))
-        run_bold = ' b="1"' if run.get("bold", item.get("bold")) else ""
-        run_italic = ' i="1"' if run.get("italic", item.get("italic")) else ""
-        run_baseline = run.get("baseline")
+        run_bold = ' b="1"' if run.get("bold", item.get("bold")) else ' b="0"'
+        run_italic = ' i="1"' if run.get("italic", item.get("italic")) else ' i="0"'
+        run_baseline = run.get("baseline") if tag == "rPr" else None
         run_baseline_attr = f' baseline="{int(float(run_baseline))}"' if run_baseline not in (None, "") else ""
-        run_text = xml_text(run.get("text", ""))
         return (
-            f'<a:r><a:rPr lang="zh-CN" sz="{run_font_size}"{run_bold}{run_italic}{run_baseline_attr}>'
+            f'<a:{tag} lang="zh-CN" sz="{run_font_size}"{run_bold}{run_italic}{run_baseline_attr}>'
             f'<a:solidFill><a:srgbClr val="{run_color}"/></a:solidFill>'
             f'<a:latin typeface="{run_font}"/><a:ea typeface="{run_font}"/><a:cs typeface="{run_font}"/>'
-            f'</a:rPr><a:t>{run_text}</a:t></a:r>'
+            f'</a:{tag}>'
         )
+
+    def run_xml(run):
+        properties = character_properties("rPr", run)
+        return f'<a:r>{properties}<a:t>{xml_text(run.get("text", ""))}</a:t></a:r>'
 
     def paragraph_xml(paragraph):
         if isinstance(paragraph, str):
             paragraph_runs = [{"text": paragraph}]
         else:
             paragraph_runs = paragraph.get("runs", [{"text": paragraph.get("text", "")}])
+        # Editors can discard every text run when replacing a whole paragraph.
+        # Leave the typing style on both the paragraph and its end mark.
+        default = character_properties("defRPr", paragraph_runs[0] if paragraph_runs else {})
+        end = character_properties("endParaRPr", paragraph_runs[-1] if paragraph_runs else {})
         return (
-            f'<a:p><a:pPr algn="{align}"/>'
+            f'<a:p><a:pPr algn="{align}">{default}</a:pPr>'
             + "".join(run_xml(run) for run in paragraph_runs)
-            + f'<a:endParaRPr lang="zh-CN" sz="{font_size}"/></a:p>'
+            + end
+            + "</a:p>"
         )
 
     if paragraphs:

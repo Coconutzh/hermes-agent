@@ -369,3 +369,37 @@ def test_sim_retries_scoped_by_source_and_render_settings(monkeypatch, tmp_path:
     marker.write_text("a" * 64)
     source.write_bytes(b"changed")
     assert cache != sim_tools._editable_resume_dir({}, paths)
+
+
+def test_editable_title_keeps_format_when_all_runs_are_replaced() -> None:
+    from xml.etree import ElementTree as ET
+
+    from build_pptx_from_manifest import text_box_xml
+
+    item = {
+        "font": "PingFang SC", "font_size": 60, "bold": True, "color": "#E8E8EC",
+        "paragraphs": [
+            "从容于腕间",
+            {"runs": [
+                {"text": "A", "color": "#112233", "italic": True},
+                {"text": "2", "font_size": 20, "bold": False, "baseline": 30000},
+            ]},
+            {"runs": []},
+        ],
+    }
+    xml = text_box_xml(1, item)
+    root = ET.fromstring(f'<root xmlns:a="a" xmlns:p="p">{xml}</root>')
+    title, mixed, empty = root.findall(".//{a}p")
+    for paragraph in (title, empty):
+        for run in paragraph.findall("{a}r"):
+            paragraph.remove(run)
+        for tag in ("{a}pPr/{a}defRPr", "{a}endParaRPr"):
+            props = paragraph.find(tag)
+            assert props.get("sz") == "6000" and props.get("b") == "1"
+            assert props.find("{a}solidFill/{a}srgbClr").get("val") == "E8E8EC"
+            assert props.find("{a}ea").get("typeface") == "PingFang SC"
+    assert mixed.find("{a}pPr/{a}defRPr").get("i") == "1"
+    assert mixed.find("{a}pPr/{a}defRPr/{a}solidFill/{a}srgbClr").get("val") == "112233"
+    assert mixed.findall("{a}r/{a}rPr")[1].get("baseline") == "30000"
+    end = mixed.find("{a}endParaRPr")
+    assert end.get("sz") == "2000" and end.get("b") == "0" and end.get("baseline") is None
